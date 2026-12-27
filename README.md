@@ -28,7 +28,9 @@
 
 ## Getting Started
 
-ยังไม่มีไฟล์ให้ดาวน์โหลด ต้อง build เอง (`TODO: ลิงก์ GitHub Releases`)
+ดาวน์โหลด [`ssx-systeminfo.exe`](https://github.com/STARSTEAM-X/SSX-SystemInfo/releases/latest/download/ssx-systeminfo.exe) จาก [Releases](https://github.com/STARSTEAM-X/SSX-SystemInfo/releases/latest) แล้วเปิดได้เลย Windows อาจเตือนว่าไม่รู้จักผู้พัฒนา เพราะไฟล์ยังไม่ได้เซ็นรับรอง
+
+หรือ build เอง:
 
 ```powershell
 git clone https://github.com/STARSTEAM-X/SSX-SystemInfo.git
