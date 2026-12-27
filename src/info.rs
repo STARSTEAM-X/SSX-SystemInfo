@@ -31,6 +31,8 @@ pub struct Row {
     pub value: String,
     /// Share in use, 0 to 1, for values that have a bar.
     pub used: Option<f32>,
+    /// Identifies this computer, so it stays out of the copied text.
+    pub private: bool,
 }
 
 impl Group {
@@ -44,7 +46,12 @@ impl Group {
     }
 
     fn bar(mut self, label: &str, value: Option<String>, used: Option<f32>) -> Self {
-        self.rows.extend(value.map(|value| Row { label: label.into(), value, used }));
+        self.rows.extend(value.map(|value| Row { label: label.into(), value, used, private: false }));
+        self
+    }
+
+    fn private(mut self, label: &str, value: Option<String>) -> Self {
+        self.rows.extend(value.map(|value| Row { label: label.into(), value, used: None, private: true }));
         self
     }
 }
@@ -83,6 +90,28 @@ pub fn scan() -> Vec<Section> {
             })
             .collect()
     })
+}
+
+/// The specs as plain text with one line per device, without the private values.
+pub fn report(sections: &[Section]) -> String {
+    let mut text = String::new();
+    for section in sections {
+        let Ok(details) = &section.details else { continue };
+        if details.groups.is_empty() {
+            continue;
+        }
+        text += &format!("{}\n", section.title);
+        for group in &details.groups {
+            text += &format!("- {}", group.name);
+            for row in group.rows.iter().filter(|row| !row.private) {
+                // The label of a volume already ends with a colon.
+                text += &format!(" | {}: {}", row.label.trim_end_matches(':'), row.value);
+            }
+            text += "\n";
+        }
+        text += "\n";
+    }
+    text.trim_end().to_owned()
 }
 
 // ---------------------------------------------------------------- Sections
@@ -305,8 +334,8 @@ fn network() -> Read {
             .row("Adapter", name)
             // A disconnected adapter reports a meaningless speed.
             .row("Link speed", adapter.number("Speed").filter(|_| connected).map(speed_text))
-            .row("IPv4 address", address.and_then(|address| address.ipv4("IPAddress")))
-            .row("MAC address", adapter.text("MACAddress"))
+            .private("IPv4 address", address.and_then(|address| address.ipv4("IPAddress")))
+            .private("MAC address", adapter.text("MACAddress"))
     });
     Ok(groups.collect::<Vec<_>>().into())
 }
@@ -324,7 +353,7 @@ fn windows() -> Read {
             .row("Version", registry_text(VERSION, "DisplayVersion"))
             .row("Build", system.text("BuildNumber").map(|build| build + &revision))
             .row("Architecture", system.text("OSArchitecture"))
-            .row("Computer name", system.text("CSName"))
+            .private("Computer name", system.text("CSName"))
             .row("Installed", system.text("InstallDate").and_then(|text| date(&text)))
             .row("Last start", system.text("LastBootUpTime").and_then(|text| date_and_time(&text)))
     });
@@ -566,6 +595,25 @@ mod tests {
         assert_eq!(date("2026"), None);
     }
 
+    #[test]
+    fn report_leaves_out_private_values() {
+        let text = |value: &str| Some(value.to_owned());
+        let section = |title, details| Section { icon: "", title, details };
+        let sections = [
+            section("Display", Err("access denied".into())),
+            section("Graphics", Ok(Vec::new().into())),
+            section("Storage", Ok(vec![Group::new("SSD").row("Size", text("1 TB")).row("C:", text("5 GB free"))].into())),
+            section(
+                "Network",
+                Ok(vec![Group::new("Ethernet").row("Status", text("Connected")).private("MAC address", text("BC:EC"))].into()),
+            ),
+        ];
+        assert_eq!(
+            report(&sections),
+            "Storage\n- SSD | Size: 1 TB | C: 5 GB free\n\nNetwork\n- Ethernet | Status: Connected"
+        );
+    }
+
     /// `cargo test -- --ignored --nocapture` prints what this computer reports.
     #[test]
     #[ignore = "reads the real computer"]
@@ -587,6 +635,7 @@ mod tests {
                 }
             }
         }
+        println!("\n---- copied text ----\n{}", report(&sections));
         assert!(sections.iter().all(|section| section.details.is_ok()));
     }
 }
