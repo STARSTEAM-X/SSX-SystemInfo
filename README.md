@@ -19,7 +19,7 @@
 
 ## Prerequisites
 
-**ใช้งาน:** Windows แบบ x86-64 (ลองแล้วเฉพาะ Windows 11) และ Microsoft Visual C++ Redistributable (x64) ซึ่งหลายเครื่องมีอยู่แล้ว
+**ใช้งาน:** Windows แบบ x86-64 (ลองแล้วเฉพาะ Windows 11) ไม่ต้องติดตั้งอะไรเพิ่ม
 
 **Build จาก source:**
 
@@ -36,7 +36,7 @@ cd SSX-SystemInfo
 cargo run --release
 ```
 
-ไฟล์โปรแกรมอยู่ที่ `target\release\ssx-systeminfo.exe` คัดลอกไฟล์เดียวไปเปิดเครื่องอื่นได้ ถ้าเครื่องนั้นมี Visual C++ Redistributable
+ไฟล์โปรแกรมอยู่ที่ `target\release\ssx-systeminfo.exe` คัดลอกไฟล์เดียวไปเปิดเครื่องอื่นได้
 
 ## Usage
 
@@ -74,6 +74,7 @@ cargo run --release
 
 ```
 .
+├── .cargo/              # ตั้งค่า build ให้รวม C runtime ไว้ใน exe
 ├── src/
 │   ├── main.rs          # หน้าต่างโปรแกรมและคิวการทดสอบ
 │   ├── info.rs          # อ่านสเปกจาก WMI, registry และ Win32
@@ -112,7 +113,6 @@ Remove-Item Env:SECTION
 
 ## Troubleshooting
 
-- **ขึ้นว่าไม่พบ `VCRUNTIME140.dll` ตอนเปิดโปรแกรม:** ติดตั้ง Microsoft Visual C++ Redistributable (x64)
 - **`failed to remove file ... ssx-systeminfo.exe` ตอน build:** โปรแกรมเปิดอยู่ ปิดก่อนแล้ว build ใหม่
 - **Speed test เขียนช้ากว่าครั้งก่อนมาก:** SSD อาจช้าลงชั่วคราวหลังเพิ่งเขียนข้อมูลเยอะ รอสักสองสามนาทีแล้ววัดใหม่
 
