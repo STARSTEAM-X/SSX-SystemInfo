@@ -2448,6 +2448,7 @@ name = "ssx-systeminfo"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "windows",
  "windows-sys 0.61.2",
  "winresource",
  "wmi",

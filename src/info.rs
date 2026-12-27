@@ -8,6 +8,8 @@ use windows_sys::Win32::Devices::Display::*;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_ANY, RegGetValueW};
 use wmi::{Variant, WMIConnection, WMIResult};
 
+use crate::device_test::Test;
+
 pub struct Section {
     /// Glyph that the icon fonts of both Windows 10 and 11 have.
     pub icon: &'static str,
@@ -24,6 +26,7 @@ pub struct Details {
 pub struct Group {
     pub name: String,
     pub rows: Vec<Row>,
+    pub test: Option<Test>,
 }
 
 pub struct Row {
@@ -37,7 +40,12 @@ pub struct Row {
 
 impl Group {
     fn new(name: impl Into<String>) -> Self {
-        Group { name: name.into(), rows: Vec::new() }
+        Group { name: name.into(), rows: Vec::new(), test: None }
+    }
+
+    fn test(mut self, test: Test) -> Self {
+        self.test = Some(test);
+        self
     }
 
     /// Leaves the row out if Windows does not report the value.
@@ -132,6 +140,7 @@ fn processor() -> Read {
             .row("L2 cache", cache(cpu.number("L2CacheSize")))
             .row("L3 cache", cache(cpu.number("L3CacheSize")))
             .row("Socket", cpu.text("SocketDesignation"))
+            .test(Test::Processor)
     });
     Ok(groups.collect::<Vec<_>>().into())
 }
@@ -161,7 +170,8 @@ fn memory() -> Read {
             usage.map(|(total, free)| share(total - free, total)),
         )
         .row("Slots in use", (slot_count > 0).then(|| format!("{} of {slot_count}", modules.len())))
-        .row("Maximum", (maximum > 0).then(|| memory_text(maximum * 1024)));
+        .row("Maximum", (maximum > 0).then(|| memory_text(maximum * 1024)))
+        .test(Test::Memory);
 
     let transfers = |value: Option<u64>| value.filter(|n| *n > 0).map(|n| format!("{n} MT/s"));
     let modules = modules.iter().map(|module| {
@@ -192,7 +202,8 @@ fn graphics() -> Read {
         .collect();
     adapters.sort_by_key(|(memory, ..)| std::cmp::Reverse(*memory));
     let groups = adapters.into_iter().map(|(memory, name, adapter)| {
-        Group::new(name)
+        Group::new(name.clone())
+            .test(Test::Graphics { name })
             .row("Dedicated memory", memory.map(memory_text))
             .row("Driver version", adapter.text("DriverVersion"))
             .row("Driver date", adapter.text("DriverDate").and_then(|text| date(&text)))
@@ -222,6 +233,7 @@ fn motherboard() -> Read {
             .row("Family", text(&computer, "SystemFamily"))
             .row("Model", text(&computer, "Model")),
         Group::new("Motherboard")
+            .test(Test::Computer)
             .row("Manufacturer", text(&board, "Manufacturer"))
             .row("Model", text(&board, "Product"))
             .row("Version", text(&board, "Version")),
@@ -236,7 +248,6 @@ fn motherboard() -> Read {
 }
 
 fn storage() -> Read {
-    const STORAGE: &str = r"ROOT\Microsoft\Windows\Storage";
     let mut disks = query(STORAGE, "SELECT DeviceId, FriendlyName, MediaType, BusType, Size FROM MSFT_PhysicalDisk")?;
     // shortcut: volumes on Storage Spaces are not listed, their disk number is not a physical disk. Join MSFT_VirtualDisk when needed.
     let partitions = query(STORAGE, "SELECT DiskNumber, DriveLetter FROM MSFT_Partition")?;
@@ -249,6 +260,7 @@ fn storage() -> Read {
             .row("Type", disk.number("MediaType").and_then(media_type).map(String::from))
             .row("Interface", disk.number("BusType").and_then(bus_name).map(String::from))
             .row("Size", disk.number("Size").map(bytes_text));
+        let mut largest: Option<(char, u64)> = None;
         for partition in &partitions {
             if partition.number("DiskNumber") != number(disk) {
                 continue;
@@ -262,8 +274,14 @@ fn storage() -> Read {
             let system = volume.and_then(|volume| volume.text("FileSystem")).map_or(String::new(), |name| format!(", {name}"));
             let value = format!("{} free of {}{system}", bytes_text(free), bytes_text(total));
             group = group.bar(&letter, Some(value), Some(share(total - free, total)));
+            if largest.is_none_or(|(_, most)| free > most) {
+                largest = letter.chars().next().map(|letter| (letter, free));
+            }
         }
-        group
+        match number(disk) {
+            Some(number) => group.test(Test::Drive { number, volume: largest }),
+            None => group,
+        }
     });
     Ok(groups.collect::<Vec<_>>().into())
 }
@@ -295,6 +313,13 @@ fn display() -> Read {
         let found = unsafe { DisplayConfigGetDeviceInfo(&mut request.header) } == 0;
         let name = found.then(|| wide_text(&request.monitorFriendlyDeviceName)).and_then(|name| clean(&name));
 
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = size_of_val(&source) as u32;
+        source.header.adapterId = path.sourceInfo.adapterId;
+        source.header.id = path.sourceInfo.id;
+        unsafe { DisplayConfigGetDeviceInfo(&mut source.header) }; // The name stays empty if this fails.
+
         let connection = connection_name(target.outputTechnology);
         let fallback = if connection == Some("Built-in") { "Built-in display" } else { "Display" };
         // Both unions hold the source variant here, because the query did not ask for virtual modes.
@@ -309,6 +334,7 @@ fn display() -> Read {
                 (rate.Denominator > 0).then(|| format!("{:.0} Hz", rate.Numerator as f64 / rate.Denominator as f64)),
             )
             .row("Connection", connection.map(String::from))
+            .test(Test::Display { device: wide_text(&source.viewGdiDeviceName) })
     });
     Ok(groups.collect::<Vec<_>>().into())
 }
@@ -329,13 +355,17 @@ fn network() -> Read {
         let index = adapter.number("Index");
         let address = addresses.iter().find(|address| address.number("Index") == index);
         let name = adapter.text("Name");
-        Group::new(adapter.text("NetConnectionID").or(name.clone()).unwrap_or("Network adapter".into()))
+        let group = Group::new(adapter.text("NetConnectionID").or(name.clone()).unwrap_or("Network adapter".into()))
             .row("Status", Some(if connected { "Connected" } else { "Not connected" }.into()))
             .row("Adapter", name)
             // A disconnected adapter reports a meaningless speed.
             .row("Link speed", adapter.number("Speed").filter(|_| connected).map(speed_text))
             .private("IPv4 address", address.and_then(|address| address.ipv4("IPAddress")))
-            .private("MAC address", adapter.text("MACAddress"))
+            .private("MAC address", adapter.text("MACAddress"));
+        match index {
+            Some(index) => group.test(Test::Network { index }),
+            None => group,
+        }
     });
     Ok(groups.collect::<Vec<_>>().into())
 }
@@ -443,7 +473,7 @@ fn short(value: f64) -> String {
 }
 
 /// Binary units, as memory is sold.
-fn memory_text(bytes: u64) -> String {
+pub fn memory_text(bytes: u64) -> String {
     let megabytes = bytes as f64 / (1 << 20) as f64;
     if megabytes < 1.0 {
         format!("{} KB", bytes / 1024)
@@ -455,10 +485,12 @@ fn memory_text(bytes: u64) -> String {
 }
 
 /// Decimal units, as printed on the drive's label.
-fn bytes_text(bytes: u64) -> String {
+pub fn bytes_text(bytes: u64) -> String {
     let gigabytes = bytes as f64 / 1e9;
     if gigabytes >= 1000.0 {
         format!("{:.2} TB", gigabytes / 1000.0)
+    } else if gigabytes < 1.0 {
+        format!("{:.0} MB", bytes as f64 / 1e6)
     } else {
         format!("{gigabytes:.1} GB")
     }
@@ -489,24 +521,25 @@ fn date_and_time(text: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- WMI and Win32
 
-const CIMV2: &str = r"ROOT\CIMV2";
+pub const CIMV2: &str = r"ROOT\CIMV2";
+pub const STORAGE: &str = r"ROOT\Microsoft\Windows\Storage";
 
-struct Object(HashMap<String, Variant>);
+pub struct Object(HashMap<String, Variant>);
 
-fn query(namespace: &str, wql: &str) -> WMIResult<Vec<Object>> {
+pub fn query(namespace: &str, wql: &str) -> WMIResult<Vec<Object>> {
     let rows: Vec<HashMap<String, Variant>> = WMIConnection::with_namespace_path(namespace)?.raw_query(wql)?;
     Ok(rows.into_iter().map(Object).collect())
 }
 
 impl Object {
-    fn text(&self, name: &str) -> Option<String> {
+    pub fn text(&self, name: &str) -> Option<String> {
         match self.0.get(name)? {
             Variant::String(text) => clean(text),
             _ => None,
         }
     }
 
-    fn number(&self, name: &str) -> Option<u64> {
+    pub fn number(&self, name: &str) -> Option<u64> {
         match *self.0.get(name)? {
             Variant::UI1(n) => Some(n.into()),
             Variant::UI2(n) => Some(n.into()),
@@ -516,7 +549,7 @@ impl Object {
         }
     }
 
-    fn ipv4(&self, name: &str) -> Option<String> {
+    pub fn ipv4(&self, name: &str) -> Option<String> {
         let Variant::Array(addresses) = self.0.get(name)? else { return None };
         addresses.iter().find_map(|address| match address {
             Variant::String(text) if text.contains('.') => Some(text.clone()),
@@ -527,7 +560,6 @@ impl Object {
 
 /// A value under HKEY_LOCAL_MACHINE, in the bytes that the registry stores.
 fn registry(key: &str, name: &str) -> Option<Vec<u8>> {
-    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (mut data, mut size) = (vec![0u8; 1024], 1024);
     let status = unsafe {
         RegGetValueW(
@@ -555,7 +587,11 @@ fn registry_number(key: &str, name: &str) -> Option<u64> {
     Some(data.iter().rev().fold(0, |value, byte| value << 8 | *byte as u64))
 }
 
-fn wide_text(text: &[u16]) -> String {
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+pub fn wide_text(text: &[u16]) -> String {
     let end = text.iter().position(|unit| *unit == 0).unwrap_or(text.len());
     String::from_utf16_lossy(&text[..end])
 }
@@ -582,7 +618,7 @@ mod tests {
         // The RTX 4050 reports a little less than 6 GB.
         let sizes = [512 << 10, 512 << 20, 6_439_305_216, 32 << 30, 33_489_801_216];
         assert_eq!(sizes.map(memory_text), ["512 KB", "512 MB", "6 GB", "32 GB", "31.2 GB"]);
-        assert_eq!([31_482_445_824, 1_024_209_543_168].map(bytes_text), ["31.5 GB", "1.02 TB"]);
+        assert_eq!([104_857_600, 31_482_445_824, 1_024_209_543_168].map(bytes_text), ["105 MB", "31.5 GB", "1.02 TB"]);
         let speeds = [100_000_000, 1_000_000_000, 1_201_000_000, 2_500_000_000];
         assert_eq!(speeds.map(speed_text), ["100 Mbps", "1 Gbps", "1.2 Gbps", "2.5 Gbps"]);
     }
