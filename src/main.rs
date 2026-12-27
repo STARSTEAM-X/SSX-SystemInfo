@@ -10,7 +10,7 @@ mod sensors;
 mod stress;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
@@ -38,6 +38,7 @@ const WARNING: &str = "\u{E7BA}";
 const ERROR: &str = "\u{E783}";
 const INFO: &str = "\u{E946}";
 const DOCUMENT: &str = "\u{E8A5}";
+const DIAGNOSTIC: &str = "\u{E9D9}";
 
 fn main() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
@@ -169,11 +170,16 @@ type Place = (usize, usize, usize);
 #[derive(Default)]
 struct App {
     sections: Vec<Section>,
+    /// False while the page of the whole computer is open.
+    section_open: bool,
     selected: usize,
     scan: Option<Receiver<Vec<Section>>>,
     copied: Option<Instant>,
     /// One test at a time, because two would disturb each other's result.
     running: Option<RunningTest>,
+    /// What is left of the test of the whole computer, and how many tests that has.
+    queue: VecDeque<Place>,
+    queue_length: usize,
     screen_test: Option<ScreenTest>,
     findings: HashMap<Place, Vec<Finding>>,
     speeds: HashMap<Place, Vec<Speed>>,
@@ -282,6 +288,33 @@ impl App {
         });
     }
 
+    /// The quick test of each device, in the order of the pages.
+    fn quick_tests(&self) -> Vec<Place> {
+        let mut places = Vec::new();
+        for (section, details) in self.sections.iter().enumerate().filter_map(|(index, s)| Some((index, s.details.as_ref().ok()?))) {
+            for (group, tests) in details.groups.iter().map(|group| &group.tests).enumerate() {
+                let quick = tests.iter().enumerate().filter(|(_, test)| test.is_quick());
+                places.extend(quick.map(|(number, _)| (section, group, number)));
+            }
+        }
+        // An unused adapter is no fault, unless there is no connection at all.
+        let is_unused = |place: &Place| matches!(self.test(*place), Some(Test::Network { connected: false, .. }));
+        let is_online = |place: &Place| matches!(self.test(*place), Some(Test::Network { connected: true, .. }));
+        if places.iter().any(is_online) {
+            places.retain(|place| !is_unused(place));
+        }
+        places
+    }
+
+    fn test_computer(&mut self) {
+        let places = self.quick_tests();
+        for place in &places {
+            self.findings.remove(place);
+        }
+        self.queue_length = places.len();
+        self.queue = places.into();
+    }
+
     /// Fills one screen with a color, until the user has seen all of them.
     fn screen_test(&mut self, ctx: &egui::Context) {
         const COLORS: [Color32; 5] = [
@@ -373,11 +406,21 @@ impl App {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
+                    if !self.sections.is_empty() {
+                        let (summary, worst) = self.computer_summary();
+                        let open = !self.section_open;
+                        if page_row(ui, DIAGNOSTIC, "Whole computer", &summary, worst, open).clicked() {
+                            self.section_open = false;
+                        }
+                    }
                     for (index, section) in self.sections.iter().enumerate() {
                         let tests = self.findings.iter().filter(|((section, ..), _)| *section == index);
                         let worst = tests.flat_map(|(_, findings)| findings).map(|finding| finding.level).max();
-                        if section_row(ui, section, worst, index == self.selected).clicked() {
+                        let summary = section.details.as_ref().map_or("Could not be read", |details| &details.summary);
+                        let open = self.section_open && index == self.selected;
+                        if page_row(ui, section.icon, section.title, summary, worst, open).clicked() {
                             self.selected = index;
+                            self.section_open = true;
                         }
                     }
                 });
@@ -404,6 +447,12 @@ impl eframe::App for App {
             self.finished = Some(place);
         }
         self.screen_test(ui.ctx());
+        if self.testing().is_none() {
+            match self.queue.pop_front() {
+                Some(next) => self.run_test(ui.ctx(), next),
+                None => self.queue_length = 0,
+            }
+        }
 
         let sidebar = egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(12);
         egui::Panel::left("sections")
@@ -415,6 +464,10 @@ impl eframe::App for App {
 
         let content = egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(24);
         let start = egui::CentralPanel::default().frame(content).show(ui, |ui| match self.sections.get(self.selected) {
+            Some(_) if !self.section_open => {
+                self.computer_ui(ui);
+                None
+            }
             Some(section) => self.section_ui(ui, section),
             None => {
                 ui.weak("Reading system…");
@@ -433,8 +486,7 @@ fn side_button(ui: &mut egui::Ui, enabled: bool, glyph: &str, label: &str) -> Re
     ui.add_enabled(enabled, button)
 }
 
-fn section_row(ui: &mut egui::Ui, section: &Section, tested: Option<Level>, selected: bool) -> Response {
-    let summary = section.details.as_ref().map_or("Could not be read", |details| &details.summary);
+fn page_row(ui: &mut egui::Ui, glyph: &str, title: &str, summary: &str, tested: Option<Level>, selected: bool) -> Response {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
     let (visuals, painter) = (ui.visuals(), ui.painter());
@@ -450,9 +502,9 @@ fn section_row(ui: &mut egui::Ui, section: &Section, tested: Option<Level>, sele
 
     let left = rect.left() + 44.0;
     let center = pos2(rect.left() + 23.0, rect.center().y);
-    painter.text(center, Align2::CENTER_CENTER, section.icon, FontId::new(20.0, icons()), accent(ui));
-    let title = FontId::new(14.0, semibold());
-    painter.text(pos2(left, rect.top() + 17.0), Align2::LEFT_CENTER, section.title, title, text);
+    painter.text(center, Align2::CENTER_CENTER, glyph, FontId::new(20.0, icons()), accent(ui));
+    let title_font = FontId::new(14.0, semibold());
+    painter.text(pos2(left, rect.top() + 17.0), Align2::LEFT_CENTER, title, title_font, text);
     let summary_text = painter.layout_job(LayoutJob {
         wrap: TextWrapping::truncate_at_width(rect.right() - 12.0 - left),
         ..LayoutJob::simple_singleline(summary.to_owned(), FontId::proportional(12.0), muted)
@@ -466,12 +518,169 @@ fn section_row(ui: &mut egui::Ui, section: &Section, tested: Option<Level>, sele
 
     response.widget_info(|| {
         let result = tested.map_or("", Level::verdict);
-        WidgetInfo::selected(Role::Button, true, selected, format!("{} {summary} {result}", section.title))
+        WidgetInfo::selected(Role::Button, true, selected, format!("{title} {summary} {result}"))
     });
     response
 }
 
 impl App {
+    /// The worst finding of a device, once it was tested.
+    fn worst(&self, place: Place) -> Option<Level> {
+        self.findings.get(&place).map(|findings| findings.first().map_or(Level::Good, |finding| finding.level))
+    }
+
+    /// Number of the running test, from 1, while the whole computer is tested.
+    fn computer_progress(&self) -> Option<usize> {
+        let running = self.running.as_ref()?.place;
+        (self.queue_length > 0 && self.quick_tests().contains(&running)).then(|| self.queue_length - self.queue.len())
+    }
+
+    fn computer_summary(&self) -> (String, Option<Level>) {
+        if let Some(number) = self.computer_progress() {
+            return (format!("Testing {number} of {}", self.queue_length), None);
+        }
+        let levels: Vec<_> = self.quick_tests().into_iter().map(|place| self.worst(place)).collect();
+        // Only a verdict about all devices is one about the computer.
+        match levels.iter().copied().collect::<Option<Vec<Level>>>() {
+            Some(levels) if !levels.is_empty() => (computer_verdict(&levels), levels.into_iter().max()),
+            _ => ("Test every device".into(), None),
+        }
+    }
+
+    fn computer_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Whole computer");
+        ui.add_space(4.0);
+        let about = "Tests every device one after the other, in about a minute. Writes a temporary file of up to 1 GB to each drive.";
+        ui.add(egui::Label::new(RichText::new(about).weak()).wrap());
+        ui.add_space(14.0);
+
+        let progress = self.computer_progress();
+        ui.horizontal(|ui| {
+            let button = |glyph, label| {
+                let text = RichText::new(label).family(semibold()).size(15.0);
+                egui::Button::new((icon(glyph, 14.0).color(accent(ui)), text)).min_size(vec2(190.0, 40.0)).corner_radius(6)
+            };
+            let Some(number) = progress else {
+                let button = button(PLAY, "Test whole computer");
+                if ui.add_enabled(self.testing().is_none() && self.scan.is_none(), button).clicked() {
+                    self.test_computer();
+                }
+                return;
+            };
+            let last = self.queue.is_empty();
+            let button = button(STOP, if last { "Finishing…" } else { "Stop" });
+            if ui.add_enabled(!last, button).clicked() {
+                // The running test ends by itself within seconds.
+                self.queue.clear();
+                self.queue_length = number;
+            }
+            ui.add_space(4.0);
+            ui.spinner();
+            let device = self.running.as_ref().and_then(|running| self.group(running.place)).map_or("", |group| &group.name);
+            ui.add(egui::Label::new(format!("Testing {number} of {}, {device}", self.queue_length)).wrap());
+        });
+        ui.add_space(14.0);
+
+        if progress.is_none()
+            && let (verdict, Some(level)) = self.computer_summary()
+        {
+            let color = level_color(ui, level);
+            egui::Frame::new().fill(color.gamma_multiply(0.12)).corner_radius(6).inner_margin(12).show(ui, |ui| {
+                // As wide as the list below, which leaves room for its scroll bar.
+                ui.set_width((ui.available_width() - 14.0).min(936.0));
+                ui.label(RichText::new(verdict).family(semibold()).size(18.0).color(color));
+            });
+            ui.add_space(10.0);
+        }
+
+        let mut open = None;
+        egui::ScrollArea::vertical().id_salt("whole computer").auto_shrink(false).show(ui, |ui| {
+            ui.set_max_width((ui.available_width() - 14.0).min(960.0));
+            for place in self.quick_tests() {
+                if self.device_row(ui, place).clicked() {
+                    open = Some(place.0);
+                }
+            }
+            ui.add_space(10.0);
+            let missing = "Not included: screens, because they need your eyes, and network adapters without a connection. \
+                           Memtest, Stress test and Speed test take longer and are on the page of each device.";
+            ui.add(egui::Label::new(RichText::new(missing).small().weak()).wrap());
+        });
+        if let Some(section) = open {
+            self.selected = section;
+            self.section_open = true;
+        }
+    }
+
+    fn group(&self, (section, group, _): Place) -> Option<&Group> {
+        self.sections.get(section)?.details.as_ref().ok()?.groups.get(group)
+    }
+
+    /// One device with its result. A click opens its page.
+    fn device_row(&self, ui: &mut egui::Ui, place: Place) -> Response {
+        let (Some(group), section) = (self.group(place), &self.sections[place.0]) else { unreachable!("made from the groups") };
+        let is_running = self.running.as_ref().is_some_and(|running| running.place == place);
+        let level = self.worst(place).filter(|_| !is_running);
+        let status = match level {
+            Some(level) => level.verdict(),
+            None if is_running => "Testing…",
+            None if self.queue.contains(&place) => "Waiting",
+            None => "Not tested",
+        };
+        let background = ui.painter().add(egui::Shape::Noop);
+        let row = ui.scope_builder(egui::UiBuilder::new().id_salt(place).sense(Sense::click()), |ui| {
+            // Text that can be selected would take the click.
+            ui.style_mut().interaction.selectable_labels = false;
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(icon(section.icon, 18.0).color(accent(ui)));
+                    ui.add_space(4.0);
+                    // The result comes first, so that a long name cannot cover it.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match level {
+                            Some(level) => {
+                                ui.label(icon(level_glyph(level), 14.0).color(level_color(ui, level)));
+                                ui.label(RichText::new(status).color(level_color(ui, level)));
+                            }
+                            None => {
+                                if is_running {
+                                    ui.spinner();
+                                }
+                                ui.weak(status);
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&group.name).family(semibold())).truncate());
+                            if group.name != section.title && ui.available_width() > 80.0 {
+                                ui.weak(section.title);
+                            }
+                        });
+                    });
+                });
+                let problems = self.findings.get(&place).filter(|_| !is_running).into_iter().flatten();
+                for finding in problems.filter(|finding| finding.level >= Level::Warning) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(32.0);
+                        ui.add(egui::Label::new(&finding.text).wrap());
+                    });
+                }
+            });
+        });
+        let response = row.response;
+        let visuals = ui.visuals();
+        if response.hovered() {
+            let color = visuals.extreme_bg_color.gamma_multiply(0.5);
+            ui.painter().set(background, egui::Shape::rect_filled(response.rect, 6.0, color));
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(response.rect, 6.0, Stroke::new(2.0, visuals.text_color()), StrokeKind::Inside);
+        }
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{} {status}", group.name)));
+        response
+    }
+
     /// Returns the test that the user started.
     fn section_ui(&self, ui: &mut egui::Ui, section: &Section) -> Option<Place> {
         let empty = match &section.details {
@@ -612,6 +821,19 @@ impl App {
     }
 }
 
+/// One sentence about all devices.
+fn computer_verdict(levels: &[Level]) -> String {
+    let count = |level| levels.iter().filter(|other| **other == level).count();
+    let devices = |count: usize| if count == 1 { "1 device".to_owned() } else { format!("{count} devices") };
+    match (count(Level::Fault), count(Level::Warning)) {
+        (0, 0) => format!("No problems found in {}", devices(levels.len())),
+        (0, 1) => "1 device needs attention".into(),
+        (0, warnings) => format!("{warnings} devices need attention"),
+        (faults, 0) => format!("Fault found in {}", devices(faults)),
+        (faults, warnings) => format!("Fault found in {}, {warnings} more to look at", devices(faults)),
+    }
+}
+
 /// One line for each kind of access, which fills while the test runs. The bars share one scale.
 fn speeds_ui(ui: &mut egui::Ui, speeds: &[Speed], not_measured: &str) {
     if speeds.is_empty() {
@@ -748,6 +970,17 @@ fn live_ui(ui: &mut egui::Ui, rows: &[LiveRow]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sums_up_the_whole_computer() {
+        use Level::*;
+        let verdict = |levels: &[Level]| computer_verdict(levels);
+        assert_eq!(verdict(&[Good, Note, Good]), "No problems found in 3 devices");
+        assert_eq!(verdict(&[Good, Warning]), "1 device needs attention");
+        assert_eq!(verdict(&[Warning, Warning]), "2 devices need attention");
+        assert_eq!(verdict(&[Fault, Good]), "Fault found in 1 device");
+        assert_eq!(verdict(&[Fault, Fault, Warning]), "Fault found in 2 devices, 1 more to look at");
+    }
 
     #[test]
     fn columns_are_balanced() {

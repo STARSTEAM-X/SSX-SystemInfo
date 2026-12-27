@@ -468,7 +468,7 @@ fn network() -> Read {
             .private("IPv4 address", address.and_then(|address| address.ipv4("IPAddress")))
             .private("MAC address", adapter.text("MACAddress"));
         match index {
-            Some(index) => group.test(Test::Network { index }),
+            Some(index) => group.test(Test::Network { index, connected }),
             None => group,
         }
     });

@@ -78,7 +78,7 @@ pub enum Test {
     DriveSpeed { letter: char, free: u64 },
     /// The name that Windows gives the screen, like `\\.\DISPLAY1`.
     Display { device: String },
-    Network { index: u64 },
+    Network { index: u64, connected: bool },
 }
 
 impl Test {
@@ -90,6 +90,11 @@ impl Test {
             Test::DriveSpeed { .. } => "Speed test",
             _ => "Test",
         }
+    }
+
+    /// Finds faults in seconds, without the help of the user.
+    pub fn is_quick(&self) -> bool {
+        !self.is_long() && !matches!(self, Test::Display { .. } | Test::MemoryDiagnostic)
     }
 
     /// Runs so long that the user can stop it.
@@ -197,7 +202,7 @@ impl Test {
             },
             Test::Drive { number, volume } => drive(&mut report, *number, *volume),
             Test::Display { device } => display(&mut report, device),
-            Test::Network { index } => {
+            Test::Network { index, .. } => {
                 let result = network(&mut report, *index);
                 report.part("the adapter", result);
             }
@@ -1071,6 +1076,30 @@ mod tests {
         fill_block(&mut blocks[0], 0);
         fill_block(&mut blocks[1], 1);
         assert!(blocks[0][3].0 != blocks[1][3].0);
+    }
+
+    #[test]
+    fn quick_tests_need_neither_time_nor_the_user() {
+        let name = || "Card".to_owned();
+        let quick = [
+            Test::Processor,
+            Test::Memory,
+            Test::Computer,
+            Test::Graphics { name: name() },
+            Test::Drive { number: 0, volume: None },
+            Test::Network { index: 0, connected: true },
+        ];
+        assert!(quick.iter().all(Test::is_quick));
+        let others = [
+            Test::Stress,
+            Test::Memtest,
+            Test::MemoryDiagnostic,
+            Test::CardMemtest { name: name() },
+            Test::CardStress { name: name(), integrated: false },
+            Test::DriveSpeed { letter: 'C', free: 0 },
+            Test::Display { device: name() },
+        ];
+        assert!(!others.iter().any(Test::is_quick));
     }
 
     #[test]
