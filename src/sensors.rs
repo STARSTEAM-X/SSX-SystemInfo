@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Performance::*;
 use crate::info::{memory_text, wide, wide_text};
 use crate::memtest::memory_status;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Sensor {
     Processor,
     Memory,
@@ -84,25 +84,32 @@ pub struct LiveRow {
     limits: (f64, f64),
 }
 
-/// The rows of each group that has a sensor. The thread behind it ends when this is dropped.
+/// Index of a section, and of a group in it.
+type Place = (usize, usize);
+
+/// The rows of every group that has a sensor. The thread behind it ends when this is dropped.
 pub struct Monitor {
-    pub groups: Mutex<Vec<(usize, Vec<LiveRow>)>>,
+    pub sensors: Vec<(Place, Sensor)>,
+    /// In the same order as the sensors.
+    pub rows: Mutex<Vec<Vec<LiveRow>>>,
 }
 
 impl Monitor {
     /// Reads the sensors every second, and calls `changed` after that.
-    pub fn start(sensors: Vec<(usize, Sensor)>, changed: impl Fn() + Send + 'static) -> Arc<Self> {
-        let groups = sensors.iter().map(|(group, _)| (*group, Vec::new())).collect();
-        let monitor = Arc::new(Monitor { groups: Mutex::new(groups) });
+    pub fn start(sensors: Vec<(Place, Sensor)>, changed: impl Fn() + Send + 'static) -> Arc<Self> {
+        let rows = Mutex::new(sensors.iter().map(|_| Vec::new()).collect());
+        let monitor = Arc::new(Monitor { sensors: sensors.clone(), rows });
         let weak: Weak<Self> = Arc::downgrade(&monitor);
         std::thread::spawn(move || {
             let mut samplers: Vec<_> = sensors.iter().map(|(_, sensor)| sampler(sensor)).collect();
+            // Usage and speed are averages, which need some time between two readings. The first one comes soon.
+            let mut wait = Duration::from_millis(300);
             loop {
-                // Usage and speed are averages, which need some time between two readings.
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(wait);
+                wait = Duration::from_secs(1);
                 let readings: Vec<_> = samplers.iter_mut().map(|sample| sample()).collect();
                 let Some(monitor) = weak.upgrade() else { break };
-                for ((_, rows), readings) in monitor.groups.lock().unwrap().iter_mut().zip(readings) {
+                for (rows, readings) in monitor.rows.lock().unwrap().iter_mut().zip(readings) {
                     *rows = update(rows, readings);
                 }
                 changed();
@@ -735,13 +742,13 @@ mod tests {
         let mut sensors = Vec::new();
         for section in crate::info::scan() {
             for group in section.details.iter().flat_map(|details| &details.groups) {
-                sensors.extend(group.sensor.clone().map(|sensor| (sensors.len(), sensor)));
+                sensors.extend(group.sensor.clone().map(|sensor| ((0, sensors.len()), sensor)));
             }
         }
         assert!(!sensors.is_empty());
         let monitor = Monitor::start(sensors, || {});
         std::thread::sleep(Duration::from_millis(5500));
-        for (group, rows) in monitor.groups.lock().unwrap().iter() {
+        for (group, rows) in monitor.rows.lock().unwrap().iter().enumerate() {
             println!("\nsensor group {group}");
             for row in rows {
                 println!("  {}: {} {:?}", row.label, row.now, row.range);

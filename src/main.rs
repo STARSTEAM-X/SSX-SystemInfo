@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod benchmark;
 mod device_test;
 mod figures;
 mod info;
@@ -20,6 +21,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontFamily, FontId, Layout, Response, RichText, Role, Sense,
     Stroke, StrokeKind, TextStyle, Theme, WidgetInfo, pos2, vec2,
 };
+use benchmark::Speed;
 use device_test::{Finding, Level, Test};
 use info::{Group, Row, Section};
 use log::Log;
@@ -174,11 +176,12 @@ struct App {
     running: Option<RunningTest>,
     screen_test: Option<ScreenTest>,
     findings: HashMap<Place, Vec<Finding>>,
+    speeds: HashMap<Place, Vec<Speed>>,
     stress: StressOptions,
     /// The test that ended in this frame, to bring its result into view.
     finished: Option<Place>,
-    /// Live values of the section on screen. Reading only those lets the graphics card of a laptop sleep.
-    monitor: Option<(usize, Arc<Monitor>)>,
+    /// Live values of every section, so that they are there as soon as the user opens it.
+    monitor: Option<Arc<Monitor>>,
 }
 
 /// What the user chose for the stress tests.
@@ -256,6 +259,7 @@ impl App {
 
     fn start_test(&mut self, ctx: &egui::Context, place: Place) {
         self.findings.remove(&place);
+        self.speeds.remove(&place);
         if let Some(Test::Display { device }) = self.test(place) {
             self.screen_test = Some(ScreenTest { place, monitor: device_test::monitor_index(device), step: 0 });
         } else {
@@ -320,15 +324,18 @@ impl App {
         }
     }
 
-    fn watch_section(&mut self, ctx: &egui::Context) {
-        if self.monitor.as_ref().is_some_and(|(section, _)| *section == self.selected) {
-            return;
+    /// Reads the sensors of all sections from now on.
+    fn watch(&mut self, ctx: &egui::Context) {
+        let mut sensors = Vec::new();
+        for (section, details) in self.sections.iter().enumerate().filter_map(|(index, s)| Some((index, s.details.as_ref().ok()?))) {
+            let groups = details.groups.iter().enumerate();
+            sensors.extend(groups.filter_map(|(group, g)| Some(((section, group), g.sensor.clone()?))));
         }
-        let Some(section) = self.sections.get(self.selected) else { return };
-        let groups = section.details.iter().flat_map(|details| details.groups.iter().enumerate());
-        let sensors = groups.filter_map(|(index, group)| Some((index, group.sensor.clone()?))).collect();
-        let ctx = ctx.clone();
-        self.monitor = Some((self.selected, Monitor::start(sensors, move || ctx.request_repaint())));
+        // A refresh keeps the history if the devices are the same.
+        if self.monitor.as_ref().is_none_or(|monitor| monitor.sensors != sensors) {
+            let ctx = ctx.clone();
+            self.monitor = Some(Monitor::start(sensors, move || ctx.request_repaint()));
+        }
     }
 
     fn copy_button(&mut self, ui: &mut egui::Ui) {
@@ -385,18 +392,18 @@ impl eframe::App for App {
             self.scan = None;
             self.sections = sections;
             self.findings.clear(); // The devices may have another order now.
-            self.monitor = None;
+            self.speeds.clear();
+            self.watch(ui.ctx());
         }
         self.finished = None;
-        if let Some((place, findings)) =
-            self.running.as_ref().and_then(|test| Some((test.place, test.findings.try_recv().ok()?)))
+        if let Some(findings) = self.running.as_ref().and_then(|test| test.findings.try_recv().ok())
+            && let Some(RunningTest { place, control, .. }) = self.running.take()
         {
-            self.running = None;
+            self.speeds.insert(place, control.speeds.lock().unwrap().clone());
             self.findings.insert(place, findings);
             self.finished = Some(place);
         }
         self.screen_test(ui.ctx());
-        self.watch_section(ui.ctx());
 
         let sidebar = egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(12);
         egui::Panel::left("sections")
@@ -495,9 +502,12 @@ impl App {
     }
 
     fn device_ui(&self, ui: &mut egui::Ui, group: &Group, index: usize) -> Option<Place> {
-        let monitored = self.monitor.as_ref().map(|(_, monitor)| monitor.groups.lock().unwrap());
-        let live = monitored.iter().flat_map(|groups| groups.iter()).find(|(place, _)| *place == index);
-        let live = live.map_or(&[][..], |(_, rows)| rows);
+        let monitored = self.monitor.as_ref().map(|monitor| (&monitor.sensors, monitor.rows.lock().unwrap()));
+        let live = monitored.as_ref().and_then(|(sensors, rows)| {
+            let number = sensors.iter().position(|(place, _)| *place == (self.selected, index))?;
+            Some(rows[number].as_slice())
+        });
+        let live = live.unwrap_or(&[]);
 
         // Long values and bars get their own line.
         let is_wide = |row: &&Row| row.used.is_some() || row.value.len() > 32;
@@ -583,6 +593,10 @@ impl App {
             }
             response.clicked()
         });
+        match running {
+            Some(running) => speeds_ui(ui, &running.control.speeds.lock().unwrap(), "…"),
+            None => speeds_ui(ui, self.speeds.get(&place).map_or(&[], Vec::as_slice), "–"),
+        }
         if let Some(findings) = self.findings.get(&place) {
             ui.add_space(8.0);
             let result = findings_ui(ui, findings);
@@ -595,6 +609,44 @@ impl App {
             return false;
         }
         clicked.inner
+    }
+}
+
+/// One line for each kind of access, which fills while the test runs. The bars share one scale.
+fn speeds_ui(ui: &mut egui::Ui, speeds: &[Speed], not_measured: &str) {
+    if speeds.is_empty() {
+        return;
+    }
+    let fastest = speeds.iter().flat_map(|speed| [speed.read, speed.write]).flatten().fold(1.0, f64::max);
+    ui.add_space(12.0);
+    ui.columns(3, |cells| {
+        for (ui, title) in cells.iter_mut().zip(["", "Read", "Write"]) {
+            fact_label(ui, title);
+        }
+    });
+    for speed in speeds {
+        ui.columns(3, |cells| {
+            for ui in cells.iter_mut() {
+                ui.spacing_mut().item_spacing.y = 2.0;
+            }
+            cells[0].label(speed.name);
+            fact_label(&mut cells[0], speed.code);
+            for (ui, value) in cells[1..].iter_mut().zip([speed.read, speed.write]) {
+                let Some(value) = value else {
+                    ui.weak(not_measured);
+                    continue;
+                };
+                ui.label(RichText::new(benchmark::speed_text(value)).family(semibold()).size(16.0));
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width() - 16.0, 6.0), Sense::hover());
+                ui.painter().rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+                let filled = rect.with_max_x(rect.left() + (rect.width() * (value / fastest) as f32).max(3.0));
+                ui.painter().rect_filled(filled, 3.0, accent(ui));
+                if let Some(requests) = speed.requests(value) {
+                    fact_label(ui, &requests);
+                }
+            }
+        });
+        ui.add_space(4.0);
     }
 }
 

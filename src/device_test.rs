@@ -26,6 +26,7 @@ use windows_sys::Win32::System::EventLog::*;
 use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
+use crate::benchmark;
 use crate::info::{CIMV2, STORAGE, bytes_text, memory_text, query, wide, wide_text};
 use crate::log::Log;
 use crate::memtest::{self, Control};
@@ -74,6 +75,7 @@ pub enum Test {
     Computer,
     /// The volume is a letter and its free bytes.
     Drive { number: u64, volume: Option<(char, u64)> },
+    DriveSpeed { letter: char, free: u64 },
     /// The name that Windows gives the screen, like `\\.\DISPLAY1`.
     Display { device: String },
     Network { index: u64 },
@@ -85,13 +87,14 @@ impl Test {
             Test::Memtest | Test::CardMemtest { .. } => "Memtest",
             Test::Stress | Test::CardStress { .. } => "Stress test",
             Test::MemoryDiagnostic => "Full test",
+            Test::DriveSpeed { .. } => "Speed test",
             _ => "Test",
         }
     }
 
     /// Runs so long that the user can stop it.
     pub fn is_long(&self) -> bool {
-        matches!(self, Test::Memtest | Test::CardMemtest { .. }) || self.is_stress()
+        matches!(self, Test::Memtest | Test::CardMemtest { .. } | Test::DriveSpeed { .. }) || self.is_stress()
     }
 
     /// Has a time and a temperature at which it stops.
@@ -113,6 +116,9 @@ impl Test {
             Test::Computer => "Looks for devices with a problem and for crashes.".into(),
             Test::Drive { volume: Some((letter, _)), .. } => {
                 format!("Writes a temporary file of up to 1 GB to {letter}: and reads it back.")
+            }
+            Test::DriveSpeed { letter, .. } => {
+                format!("Measures large and small files on {letter}: for about a minute. Writes up to 9 GB in total.")
             }
             Test::Drive { volume: None, .. } => "Reads the health that Windows recorded.".into(),
             Test::Display { .. } => "Fills this screen with plain colors, to find dead pixels.".into(),
@@ -154,6 +160,9 @@ impl Test {
         for finding in &findings {
             log.write("", &format!("{:?}: {}", finding.level, finding.text));
         }
+        for speed in control.speeds.lock().iter().flat_map(|speeds| speeds.iter()) {
+            log.write("", &speed.text());
+        }
         if let Some(error) = log.error() {
             findings.push(Finding { level: Level::Note, text: format!("Could not write the log: {error}") });
         }
@@ -181,6 +190,11 @@ impl Test {
                 Err(error) => card_error(&mut report, error),
             },
             Test::Computer => computer(&mut report),
+            Test::DriveSpeed { letter, free } => match benchmark::run(*letter, *free, control) {
+                Ok(text) if control.stopped() => report.note(text),
+                Ok(text) => report.good(text),
+                Err(error) => report.part(&format!("the speed of {letter}:"), Err(error)),
+            },
             Test::Drive { number, volume } => drive(&mut report, *number, *volume),
             Test::Display { device } => display(&mut report, device),
             Test::Network { index } => {
@@ -681,14 +695,14 @@ const BLOCK: usize = 8 << 20;
 /// Memory that starts at a multiple of the sector size, which unbuffered access needs.
 #[repr(C, align(4096))]
 #[derive(Clone)]
-struct Page([u64; 512]);
+pub struct Page(pub [u64; 512]);
 
-fn bytes(pages: &mut [Page]) -> &mut [u8] {
+pub fn bytes(pages: &mut [Page]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(pages.as_mut_ptr().cast(), size_of_val(pages)) }
 }
 
 /// Data that a drive cannot compress, different in every block.
-fn fill_block(pages: &mut [Page], block: u64) {
+pub fn fill_block(pages: &mut [Page], block: u64) {
     let mut x = (block + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     for value in pages.iter_mut().flat_map(|page| &mut page.0) {
         x ^= x << 13;
@@ -698,24 +712,28 @@ fn fill_block(pages: &mut [Page], block: u64) {
     }
 }
 
-fn write_and_read(report: &mut Report, letter: char, free: u64) -> Checked {
+/// Opens a new file on the drive, unbuffered, to reach the drive and not the cache of Windows.
+/// Windows deletes the file even if this program stops.
+pub fn temporary_file(letter: char, more_flags: u32) -> std::io::Result<File> {
     // Standard users cannot write to the root of the Windows drive.
     let temporary = std::env::temp_dir();
     let on_drive = temporary.to_string_lossy().to_uppercase().starts_with(&format!("{letter}:"));
     let folder = if on_drive { temporary } else { PathBuf::from(format!(r"{letter}:\")) };
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_DELETE_ON_CLOSE | more_flags)
+        .open(folder.join(format!("ssx-systeminfo-test-{}.tmp", std::process::id())))
+}
+
+fn write_and_read(report: &mut Report, letter: char, free: u64) -> Checked {
     let blocks = (free / 2).min(1 << 30) / BLOCK as u64;
     if blocks == 0 {
         report.warning(format!("{letter}: is almost full, so it was not tested. Free some space."));
         return Ok(());
     }
-    // Unbuffered, to reach the drive and not the cache of Windows. Windows deletes the file even if this program stops.
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_DELETE_ON_CLOSE)
-        .open(folder.join(format!("ssx-systeminfo-test-{}.tmp", std::process::id())))?;
-    write_and_compare(report, &mut file, blocks)
+    write_and_compare(report, &mut temporary_file(letter, 0)?, blocks)
 }
 
 fn write_and_compare(report: &mut Report, file: &mut File, blocks: u64) -> Checked {

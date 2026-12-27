@@ -377,7 +377,13 @@ fn storage() -> Read {
         }
         let group = group.figure(Figure::Drive { space: drive_space });
         match number(disk) {
-            Some(number) => group.test(Test::Drive { number, volume: largest }),
+            Some(number) => {
+                let group = group.test(Test::Drive { number, volume: largest });
+                match largest {
+                    Some((letter, free)) => group.test(Test::DriveSpeed { letter, free }),
+                    None => group,
+                }
+            }
             None => group,
         }
     });
