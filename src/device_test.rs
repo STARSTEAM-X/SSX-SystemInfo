@@ -17,15 +17,17 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::core::s;
+use windows::core::{PCSTR, s};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, LPARAM, RECT, SYSTEMTIME};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING};
 use windows_sys::Win32::System::EventLog::*;
 use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
 use crate::info::{CIMV2, STORAGE, bytes_text, memory_text, query, wide, wide_text};
+use crate::memtest::{self, Control};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -48,7 +50,11 @@ pub struct Finding {
 pub enum Test {
     Processor,
     Memory,
+    Memtest,
+    /// The tool of Windows, which tests all memory during a restart.
+    MemoryDiagnostic,
     Graphics { name: String },
+    CardMemtest { name: String },
     /// Everything in Device Manager, plus crashes.
     Computer,
     /// The volume is a letter and its free bytes.
@@ -59,11 +65,27 @@ pub enum Test {
 }
 
 impl Test {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Test::Memtest | Test::CardMemtest { .. } => "Memtest",
+            Test::MemoryDiagnostic => "Full test",
+            _ => "Test",
+        }
+    }
+
+    /// Runs until the user stops it.
+    pub fn is_endless(&self) -> bool {
+        matches!(self, Test::Memtest | Test::CardMemtest { .. })
+    }
+
     /// What the test does, to show before it starts.
     pub fn about(&self) -> String {
         match self {
             Test::Processor => "Calculates on every thread for 5 seconds.".into(),
             Test::Memory => "Fills half of the free memory and reads it back.".into(),
+            Test::Memtest => "Tests almost all free memory until you stop it. Close other programs first.".into(),
+            Test::MemoryDiagnostic => "Opens Windows Memory Diagnostic, to test all memory during a restart.".into(),
+            Test::CardMemtest { .. } => "Tests the memory of this card until you stop it.".into(),
             Test::Graphics { .. } => "Calculates on this graphics card for 5 seconds.".into(),
             Test::Computer => "Looks for devices with a problem and for crashes.".into(),
             Test::Drive { volume: Some((letter, _)), .. } => {
@@ -75,12 +97,21 @@ impl Test {
         }
     }
 
-    pub fn run(&self) -> Vec<Finding> {
+    pub fn run(&self, control: &Control) -> Vec<Finding> {
         let mut report = Report(Vec::new());
         match self {
             Test::Processor => processor(&mut report),
             Test::Memory => memory(&mut report),
+            Test::Memtest => report.0 = memtest::memory(control),
+            Test::MemoryDiagnostic => {
+                let result = open_memory_diagnostic(&mut report);
+                report.part("all memory", result);
+            }
             Test::Graphics { name } => graphics(&mut report, name),
+            Test::CardMemtest { name } => match memtest::card(name, control) {
+                Ok(findings) => report.0 = findings,
+                Err(error) => card_error(&mut report, error),
+            },
             Test::Computer => computer(&mut report),
             Test::Drive { number, volume } => drive(&mut report, *number, *volume),
             Test::Display { device } => display(&mut report, device),
@@ -125,7 +156,7 @@ impl Report {
 
 const RUN_TIME: Duration = Duration::from_secs(5);
 
-fn thread_count() -> usize {
+pub fn thread_count() -> usize {
     std::thread::available_parallelism().map_or(1, |count| count.get())
 }
 
@@ -186,6 +217,8 @@ fn memory(report: &mut Report) {
         (47, "The memory corrected an error", REPLACE),
     ]);
     report.part("the recorded memory errors", result);
+    let result = diagnostic_result(report);
+    report.part("the result of Windows Memory Diagnostic", result);
     let result = memory_speed(report);
     report.part("the memory speed", result);
 
@@ -217,6 +250,32 @@ fn memory(report: &mut Report) {
     };
     let result = test();
     report.part("the memory", result);
+}
+
+/// Windows Memory Diagnostic leaves its result in the event log.
+fn diagnostic_result(report: &mut Report) -> Checked {
+    let events = events("*[System[Provider[@Name='Microsoft-Windows-MemoryDiagnostics-Results'] and (EventID=1101 or EventID=1102 or EventID=1201 or EventID=1202)]]")?;
+    if let Some(newest) = events.first() {
+        let date = event_date(newest).unwrap_or_default();
+        if newest.contains(">1102</EventID>") || newest.contains(">1202</EventID>") {
+            report.fault(format!(
+                "Windows Memory Diagnostic found errors in the memory on {date}. Test with one module at a time to find the faulty one."
+            ));
+        } else {
+            report.good(format!("Windows Memory Diagnostic found no errors on {date}."));
+        }
+    }
+    Ok(())
+}
+
+fn open_memory_diagnostic(report: &mut Report) -> Checked {
+    let tool = wide("mdsched.exe");
+    let result = unsafe { ShellExecuteW(null_mut(), null(), tool.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    if result as usize <= 32 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    report.note("Choose in the window of Windows when to restart. Afterwards, Test shows the result here.");
+    Ok(())
 }
 
 fn memory_speed(report: &mut Report) -> Checked {
@@ -298,10 +357,53 @@ fn graphics(report: &mut Report, name: &str) {
         Ok((rounds, wrong)) => report.fault(format!(
             "{wrong} of {rounds} rounds gave a wrong result. Undo any overclock and check the cooling. If it continues, the card may be faulty."
         )),
-        Err(error) if matches!(error.code(), DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_RESET) => {
-            report.fault(format!("The card stopped responding during the test. Update its driver and check the cooling. ({error})"));
-        }
-        Err(error) => report.part("the graphics card", Err(error.into())),
+        Err(error) => card_error(report, error),
+    }
+}
+
+fn card_error(report: &mut Report, error: windows::core::Error) {
+    if matches!(error.code(), DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_RESET) {
+        report.fault(format!("The card stopped responding during the test. Update its driver and check the cooling. ({error})"));
+    } else {
+        report.part("the graphics card", Err(error.into()));
+    }
+}
+
+/// Opens the card with this name.
+pub fn open_card(name: &str) -> windows::core::Result<(IDXGIAdapter1, ID3D11Device, ID3D11DeviceContext)> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut index = 0;
+        let adapter = loop {
+            let adapter = factory.EnumAdapters1(index)?; // DXGI_ERROR_NOT_FOUND after the last one
+            if wide_text(&adapter.GetDesc1()?.Description).trim() == name {
+                break adapter;
+            }
+            index += 1;
+        };
+        let (mut device, mut context) = (None, None);
+        D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            Default::default(),
+            D3D11_CREATE_DEVICE_FLAG(0),
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+        Ok((adapter, device.expect("set on success"), context.expect("set on success")))
+    }
+}
+
+/// Compiles a compute shader.
+pub fn compile(source: &str, entry: PCSTR) -> windows::core::Result<Vec<u8>> {
+    let mut code = None;
+    unsafe {
+        D3DCompile(source.as_ptr().cast(), source.len(), None, None, None, entry, s!("cs_5_0"), 0, 0, &mut code, None)?;
+        let code = code.expect("set on success");
+        Ok(std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()).to_vec())
     }
 }
 
@@ -346,35 +448,9 @@ fn calculate_on_card(name: &str) -> windows::core::Result<(u32, u32)> {
     });
 
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-        let mut index = 0;
-        let adapter = loop {
-            let adapter = factory.EnumAdapters1(index)?; // DXGI_ERROR_NOT_FOUND after the last one
-            if wide_text(&adapter.GetDesc1()?.Description).trim() == name {
-                break adapter;
-            }
-            index += 1;
-        };
-        let (mut device, mut context) = (None, None);
-        D3D11CreateDevice(
-            &adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            Default::default(),
-            D3D11_CREATE_DEVICE_FLAG(0),
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )?;
-        let (device, context) = (device.expect("set on success"), context.expect("set on success"));
-
-        let mut code = None;
-        D3DCompile(SHADER.as_ptr().cast(), SHADER.len(), None, None, None, s!("main"), s!("cs_5_0"), 0, 0, &mut code, None)?;
-        let code = code.expect("set on success");
-        let code = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let (_, device, context) = open_card(name)?;
         let mut shader = None;
-        device.CreateComputeShader(code, None, Some(&mut shader))?;
+        device.CreateComputeShader(&compile(SHADER, s!("main"))?, None, Some(&mut shader))?;
 
         let mut description = D3D11_BUFFER_DESC {
             ByteWidth: (CARD_VALUES * 4) as u32,
@@ -961,19 +1037,33 @@ mod tests {
     }
 
     /// `cargo test --release -- --ignored --nocapture --test-threads=1` tests every device of this computer.
+    /// Set SECTION, for example to Memory, to test only that section.
     #[test]
     #[ignore = "tests the real devices and writes a temporary file to each drive"]
     fn real_devices() {
+        let only = std::env::var("SECTION").ok();
         for section in crate::info::scan() {
+            if only.as_ref().is_some_and(|only| only != section.title) {
+                continue;
+            }
             for group in section.details.iter().flat_map(|details| &details.groups) {
-                let Some(test) = &group.test else { continue };
-                let start = Instant::now();
-                let findings = test.run();
-                println!("\n{}, {} ({:.1?})", section.title, group.name, start.elapsed());
-                for finding in &findings {
-                    println!("  {:?}: {}", finding.level, finding.text);
+                for test in group.tests.iter().filter(|test| !matches!(test, Test::MemoryDiagnostic)) {
+                    let (start, control) = (Instant::now(), std::sync::Arc::new(Control::default()));
+                    if test.is_endless() {
+                        let control = control.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(20));
+                            println!("\n  status: {}", control.status.lock().unwrap());
+                            control.stop.store(true, Ordering::Relaxed);
+                        });
+                    }
+                    let findings = test.run(&control);
+                    println!("\n{}, {}, {} ({:.1?})", section.title, group.name, test.label(), start.elapsed());
+                    for finding in &findings {
+                        println!("  {:?}: {}", finding.level, finding.text);
+                    }
+                    assert!(!findings.is_empty());
                 }
-                assert!(!findings.is_empty());
             }
         }
     }

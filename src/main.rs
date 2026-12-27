@@ -2,9 +2,11 @@
 
 mod device_test;
 mod info;
+mod memtest;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -15,11 +17,13 @@ use eframe::egui::{
 };
 use device_test::{Finding, Level, Test};
 use info::{Group, Section};
+use memtest::Control;
 
 const REFRESH: &str = "\u{E72C}";
 const COPY: &str = "\u{E8C8}";
 const CHECK_MARK: &str = "\u{E73E}";
 const PLAY: &str = "\u{E768}";
+const STOP: &str = "\u{E71A}";
 const WARNING: &str = "\u{E7BA}";
 const ERROR: &str = "\u{E783}";
 const INFO: &str = "\u{E946}";
@@ -136,8 +140,8 @@ fn icon(glyph: &str, size: f32) -> RichText {
 
 // ---------------------------------------------------------------- App
 
-/// Index of a section, and of a group in it.
-type Place = (usize, usize);
+/// Index of a section, of a group in it, and of a test in the group.
+type Place = (usize, usize, usize);
 
 #[derive(Default)]
 struct App {
@@ -146,9 +150,15 @@ struct App {
     scan: Option<Receiver<Vec<Section>>>,
     copied: Option<Instant>,
     /// One test at a time, because two would disturb each other's result.
-    running: Option<(Place, Receiver<Vec<Finding>>)>,
+    running: Option<RunningTest>,
     screen_test: Option<ScreenTest>,
     findings: HashMap<Place, Vec<Finding>>,
+}
+
+struct RunningTest {
+    place: Place,
+    control: Arc<Control>,
+    findings: Receiver<Vec<Finding>>,
 }
 
 struct ScreenTest {
@@ -171,12 +181,12 @@ impl App {
     }
 
     fn testing(&self) -> Option<Place> {
-        let running = self.running.as_ref().map(|(place, _)| *place);
+        let running = self.running.as_ref().map(|test| test.place);
         running.or(self.screen_test.as_ref().map(|test| test.place))
     }
 
-    fn test(&self, (section, group): Place) -> Option<&Test> {
-        self.sections.get(section)?.details.as_ref().ok()?.groups.get(group)?.test.as_ref()
+    fn test(&self, (section, group, test): Place) -> Option<&Test> {
+        self.sections.get(section)?.details.as_ref().ok()?.groups.get(group)?.tests.get(test)
     }
 
     fn start_test(&mut self, ctx: &egui::Context, place: Place) {
@@ -190,13 +200,14 @@ impl App {
 
     fn run_test(&mut self, ctx: &egui::Context, place: Place) {
         let Some(test) = self.test(place).cloned() else { return };
-        let (sender, receiver) = channel();
+        let (sender, findings) = channel();
+        let control = Arc::new(Control::default());
+        self.running = Some(RunningTest { place, control: control.clone(), findings });
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            _ = sender.send(test.run());
+            _ = sender.send(test.run(&control));
             ctx.request_repaint();
         });
-        self.running = Some((place, receiver));
     }
 
     /// Fills one screen with a color, until the user has seen all of them.
@@ -297,7 +308,7 @@ impl eframe::App for App {
             self.findings.clear(); // The devices may have another order now.
         }
         if let Some((place, findings)) =
-            self.running.as_ref().and_then(|(place, test)| Some((*place, test.try_recv().ok()?)))
+            self.running.as_ref().and_then(|test| Some((test.place, test.findings.try_recv().ok()?)))
         {
             self.running = None;
             self.findings.insert(place, findings);
@@ -384,11 +395,11 @@ impl App {
                     ui.add_space(10.0);
                 }
                 group_ui(ui, group, index);
-                let place = (self.selected, index);
-                if let Some(test) = &group.test
-                    && self.test_ui(ui, group, test, place)
-                {
-                    start = Some(place);
+                for (number, test) in group.tests.iter().enumerate() {
+                    let place = (self.selected, index, number);
+                    if self.test_ui(ui, group, test, place) {
+                        start = Some(place);
+                    }
                 }
             }
         });
@@ -398,22 +409,38 @@ impl App {
     /// Returns true if the user started the test.
     fn test_ui(&self, ui: &mut egui::Ui, group: &Group, test: &Test, place: Place) -> bool {
         ui.add_space(8.0);
-        let testing = self.testing();
+        let running = self.running.as_ref().filter(|running| running.place == place);
+        let stopping = running.is_some_and(|running| running.control.stop.load(Ordering::Relaxed));
+        let can_stop = running.is_some() && test.is_endless();
         let clicked = ui.horizontal(|ui| {
-            let label = if testing == Some(place) { "Testing…" } else { "Test" };
-            let button = egui::Button::new((icon(PLAY, 12.0), label)).min_size(vec2(84.0, 30.0)).corner_radius(6);
-            let response = ui.add_enabled(testing.is_none() && self.scan.is_none(), button);
+            let (glyph, label) = match (self.testing() == Some(place), can_stop) {
+                (true, true) if stopping => (STOP, "Stopping…"),
+                (true, true) => (STOP, "Stop"),
+                (true, false) => (PLAY, "Testing…"),
+                (false, _) => (PLAY, test.label()),
+            };
+            let enabled = if can_stop { !stopping } else { self.testing().is_none() && self.scan.is_none() };
+            let button = egui::Button::new((icon(glyph, 12.0), label)).min_size(vec2(100.0, 30.0)).corner_radius(6);
+            let response = ui.add_enabled(enabled, button);
             response.widget_info(|| {
                 WidgetInfo::labeled(Role::Button, response.enabled(), format!("{label} {}", group.name))
             });
-            if testing == Some(place) {
-                ui.spinner();
+            match running {
+                Some(running) => {
+                    ui.spinner();
+                    let status = running.control.status.lock().unwrap().clone();
+                    ui.add(egui::Label::new(if status.is_empty() { test.about() } else { status }).wrap());
+                }
+                None => _ = ui.add(egui::Label::new(RichText::new(test.about()).weak()).wrap()),
             }
-            ui.weak(test.about());
             response.clicked()
         });
         if let Some(findings) = self.findings.get(&place) {
             findings_ui(ui, findings);
+        }
+        if can_stop && clicked.inner {
+            self.running.iter().for_each(|running| running.control.stop.store(true, Ordering::Relaxed));
+            return false;
         }
         clicked.inner
     }
