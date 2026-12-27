@@ -292,7 +292,7 @@ impl Memtest<'_> {
     }
 }
 
-fn memory_status() -> MEMORYSTATUSEX {
+pub fn memory_status() -> MEMORYSTATUSEX {
     let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     unsafe { GlobalMemoryStatusEx(&mut status) };
     status
