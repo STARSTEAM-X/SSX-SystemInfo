@@ -128,4 +128,4 @@ Remove-Item Env:SECTION
 
 ## License
 
-`TODO: เลือก license และเพิ่มไฟล์ LICENSE`
+MIT ดูรายละเอียดใน [LICENSE](LICENSE)
