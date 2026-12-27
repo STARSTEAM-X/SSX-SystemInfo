@@ -26,7 +26,7 @@ pub struct Details {
 pub struct Group {
     pub name: String,
     pub rows: Vec<Row>,
-    pub test: Option<Test>,
+    pub tests: Vec<Test>,
 }
 
 pub struct Row {
@@ -40,11 +40,11 @@ pub struct Row {
 
 impl Group {
     fn new(name: impl Into<String>) -> Self {
-        Group { name: name.into(), rows: Vec::new(), test: None }
+        Group { name: name.into(), rows: Vec::new(), tests: Vec::new() }
     }
 
     fn test(mut self, test: Test) -> Self {
-        self.test = Some(test);
+        self.tests.push(test);
         self
     }
 
@@ -171,7 +171,9 @@ fn memory() -> Read {
         )
         .row("Slots in use", (slot_count > 0).then(|| format!("{} of {slot_count}", modules.len())))
         .row("Maximum", (maximum > 0).then(|| memory_text(maximum * 1024)))
-        .test(Test::Memory);
+        .test(Test::Memory)
+        .test(Test::Memtest)
+        .test(Test::MemoryDiagnostic);
 
     let transfers = |value: Option<u64>| value.filter(|n| *n > 0).map(|n| format!("{n} MT/s"));
     let modules = modules.iter().map(|module| {
@@ -203,7 +205,8 @@ fn graphics() -> Read {
     adapters.sort_by_key(|(memory, ..)| std::cmp::Reverse(*memory));
     let groups = adapters.into_iter().map(|(memory, name, adapter)| {
         Group::new(name.clone())
-            .test(Test::Graphics { name })
+            .test(Test::Graphics { name: name.clone() })
+            .test(Test::CardMemtest { name })
             .row("Dedicated memory", memory.map(memory_text))
             .row("Driver version", adapter.text("DriverVersion"))
             .row("Driver date", adapter.text("DriverDate").and_then(|text| date(&text)))
