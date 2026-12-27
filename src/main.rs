@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
 mod device_test;
+mod figures;
 mod info;
 mod memtest;
+mod sensors;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,8 +18,9 @@ use eframe::egui::{
     Stroke, StrokeKind, TextStyle, Theme, WidgetInfo, pos2, vec2,
 };
 use device_test::{Finding, Level, Test};
-use info::{Group, Section};
+use info::{Group, Row, Section};
 use memtest::Control;
+use sensors::{LiveRow, Monitor};
 
 const REFRESH: &str = "\u{E72C}";
 const COPY: &str = "\u{E8C8}";
@@ -34,8 +37,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
-            .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([760.0, 420.0]),
+            .with_inner_size([1040.0, 720.0])
+            .with_min_inner_size([800.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -52,6 +55,9 @@ fn main() -> eframe::Result {
 }
 
 // ---------------------------------------------------------------- Look, shared with SSX DiskInfo
+
+/// Space between the blocks of a device.
+const BLOCK: f32 = 18.0;
 
 fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
@@ -134,6 +140,15 @@ fn level_color(ui: &egui::Ui, level: Level) -> Color32 {
     }
 }
 
+fn level_glyph(level: Level) -> &'static str {
+    match level {
+        Level::Good => CHECK_MARK,
+        Level::Note => INFO,
+        Level::Warning => WARNING,
+        Level::Fault => ERROR,
+    }
+}
+
 fn icon(glyph: &str, size: f32) -> RichText {
     RichText::new(glyph).family(icons()).size(size)
 }
@@ -153,6 +168,10 @@ struct App {
     running: Option<RunningTest>,
     screen_test: Option<ScreenTest>,
     findings: HashMap<Place, Vec<Finding>>,
+    /// The test that ended in this frame, to bring its result into view.
+    finished: Option<Place>,
+    /// Live values of the section on screen. Reading only those lets the graphics card of a laptop sleep.
+    monitor: Option<(usize, Arc<Monitor>)>,
 }
 
 struct RunningTest {
@@ -252,6 +271,17 @@ impl App {
         }
     }
 
+    fn watch_section(&mut self, ctx: &egui::Context) {
+        if self.monitor.as_ref().is_some_and(|(section, _)| *section == self.selected) {
+            return;
+        }
+        let Some(section) = self.sections.get(self.selected) else { return };
+        let groups = section.details.iter().flat_map(|details| details.groups.iter().enumerate());
+        let sensors = groups.filter_map(|(index, group)| Some((index, group.sensor.clone()?))).collect();
+        let ctx = ctx.clone();
+        self.monitor = Some((self.selected, Monitor::start(sensors, move || ctx.request_repaint())));
+    }
+
     fn copy_button(&mut self, ui: &mut egui::Ui) {
         const FEEDBACK: Duration = Duration::from_secs(2);
         let left = self.copied.and_then(|time| FEEDBACK.checked_sub(time.elapsed()));
@@ -290,7 +320,9 @@ impl App {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     for (index, section) in self.sections.iter().enumerate() {
-                        if section_row(ui, section, index == self.selected).clicked() {
+                        let tests = self.findings.iter().filter(|((section, ..), _)| *section == index);
+                        let worst = tests.flat_map(|(_, findings)| findings).map(|finding| finding.level).max();
+                        if section_row(ui, section, worst, index == self.selected).clicked() {
                             self.selected = index;
                         }
                     }
@@ -306,18 +338,22 @@ impl eframe::App for App {
             self.scan = None;
             self.sections = sections;
             self.findings.clear(); // The devices may have another order now.
+            self.monitor = None;
         }
+        self.finished = None;
         if let Some((place, findings)) =
             self.running.as_ref().and_then(|test| Some((test.place, test.findings.try_recv().ok()?)))
         {
             self.running = None;
             self.findings.insert(place, findings);
+            self.finished = Some(place);
         }
         self.screen_test(ui.ctx());
+        self.watch_section(ui.ctx());
 
         let sidebar = egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(12);
         egui::Panel::left("sections")
-            .exact_size(270.0)
+            .exact_size(256.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(sidebar)
@@ -337,7 +373,7 @@ impl eframe::App for App {
     }
 }
 
-fn section_row(ui: &mut egui::Ui, section: &Section, selected: bool) -> Response {
+fn section_row(ui: &mut egui::Ui, section: &Section, tested: Option<Level>, selected: bool) -> Response {
     let summary = section.details.as_ref().map_or("Could not be read", |details| &details.summary);
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
@@ -363,46 +399,93 @@ fn section_row(ui: &mut egui::Ui, section: &Section, selected: bool) -> Response
     });
     painter.galley(pos2(left, rect.top() + 35.0 - summary_text.size().y / 2.0), summary_text, muted);
 
+    if let Some(level) = tested {
+        let place = pos2(rect.right() - 18.0, rect.top() + 17.0);
+        painter.text(place, Align2::CENTER_CENTER, level_glyph(level), FontId::new(14.0, icons()), level_color(ui, level));
+    }
+
     response.widget_info(|| {
-        WidgetInfo::selected(Role::Button, true, selected, format!("{} {summary}", section.title))
+        let result = tested.map_or("", verdict);
+        WidgetInfo::selected(Role::Button, true, selected, format!("{} {summary} {result}", section.title))
     });
     response
 }
 
 impl App {
-    /// Returns the group whose test the user started.
+    /// Returns the test that the user started.
     fn section_ui(&self, ui: &mut egui::Ui, section: &Section) -> Option<Place> {
-        ui.heading(section.title);
-        ui.add_space(16.0);
-        let details = match &section.details {
-            Err(error) => {
-                ui.label(format!("Windows could not report this: {error}"));
-                return None;
-            }
-            Ok(details) if details.groups.is_empty() => {
-                ui.label("Windows did not report any.");
-                return None;
-            }
-            Ok(details) => details,
+        let empty = match &section.details {
+            Err(error) => Some(format!("Windows could not report this: {error}")),
+            Ok(details) => details.groups.is_empty().then(|| "Windows did not report any.".into()),
         };
+        if let Some(text) = empty {
+            ui.heading(section.title);
+            ui.add_space(8.0);
+            ui.label(text);
+            return None;
+        }
         let mut start = None;
         // One scroll position per section.
         egui::ScrollArea::vertical().id_salt(section.title).auto_shrink(false).show(ui, |ui| {
-            for (index, group) in details.groups.iter().enumerate() {
+            // Room for the scroll bar, and related values close together in a wide window.
+            ui.set_max_width((ui.available_width() - 14.0).min(960.0));
+            for (index, group) in section.details.iter().flat_map(|details| details.groups.iter().enumerate()) {
                 if index > 0 {
-                    ui.add_space(10.0);
+                    ui.add_space(BLOCK);
                     ui.separator();
-                    ui.add_space(10.0);
+                    ui.add_space(BLOCK);
                 }
-                group_ui(ui, group, index);
-                for (number, test) in group.tests.iter().enumerate() {
-                    let place = (self.selected, index, number);
-                    if self.test_ui(ui, group, test, place) {
-                        start = Some(place);
-                    }
-                }
+                start = start.or(self.device_ui(ui, group, index));
             }
         });
+        start
+    }
+
+    fn device_ui(&self, ui: &mut egui::Ui, group: &Group, index: usize) -> Option<Place> {
+        let monitored = self.monitor.as_ref().map(|(_, monitor)| monitor.groups.lock().unwrap());
+        let live = monitored.iter().flat_map(|groups| groups.iter()).find(|(place, _)| *place == index);
+        let live = live.map_or(&[][..], |(_, rows)| rows);
+
+        // Long values and bars get their own line.
+        let is_wide = |row: &&Row| row.used.is_some() || row.value.len() > 32;
+        let (wide, short): (Vec<_>, Vec<_>) = group.rows.iter().partition(is_wide);
+        let mut start = None;
+        ui.horizontal_top(|ui| {
+            if let Some(figure) = &group.figure {
+                figure.show(ui, live);
+                ui.add_space(20.0);
+            }
+            ui.vertical(|ui| {
+                let size = if group.figure.is_some() { 24.0 } else { 18.0 };
+                ui.add(egui::Label::new(RichText::new(&group.name).family(semibold()).size(size)).wrap());
+                ui.add_space(8.0);
+                facts(ui, &short);
+                for row in wide {
+                    wide_fact(ui, row);
+                    ui.add_space(6.0);
+                }
+                if group.sensor.is_none() {
+                    start = self.tests_ui(ui, group, index);
+                }
+            });
+        });
+        if group.sensor.is_some() {
+            ui.add_space(BLOCK);
+            live_ui(ui, live);
+            start = self.tests_ui(ui, group, index);
+        }
+        start
+    }
+
+    /// Returns the test that the user started.
+    fn tests_ui(&self, ui: &mut egui::Ui, group: &Group, index: usize) -> Option<Place> {
+        let mut start = None;
+        for (number, test) in group.tests.iter().enumerate() {
+            let place = (self.selected, index, number);
+            if self.test_ui(ui, group, test, place) {
+                start = Some(place);
+            }
+        }
         start
     }
 
@@ -420,11 +503,13 @@ impl App {
                 (false, _) => (PLAY, test.label()),
             };
             let enabled = if can_stop { !stopping } else { self.testing().is_none() && self.scan.is_none() };
-            let button = egui::Button::new((icon(glyph, 12.0), label)).min_size(vec2(100.0, 30.0)).corner_radius(6);
+            let glyph = icon(glyph, 12.0).color(accent(ui));
+            let button = egui::Button::new((glyph, label)).min_size(vec2(112.0, 32.0)).corner_radius(6);
             let response = ui.add_enabled(enabled, button);
             response.widget_info(|| {
                 WidgetInfo::labeled(Role::Button, response.enabled(), format!("{label} {}", group.name))
             });
+            ui.add_space(4.0);
             match running {
                 Some(running) => {
                     ui.spinner();
@@ -436,7 +521,11 @@ impl App {
             response.clicked()
         });
         if let Some(findings) = self.findings.get(&place) {
-            findings_ui(ui, findings);
+            ui.add_space(8.0);
+            let result = findings_ui(ui, findings);
+            if self.finished == Some(place) {
+                result.scroll_to_me(None);
+            }
         }
         if can_stop && clicked.inner {
             self.running.iter().for_each(|running| running.control.stop.store(true, Ordering::Relaxed));
@@ -446,49 +535,119 @@ impl App {
     }
 }
 
-/// The findings are sorted, the worst one first.
-fn findings_ui(ui: &mut egui::Ui, findings: &[Finding]) {
-    let verdict = match findings.first().map(|finding| finding.level) {
-        Some(Level::Fault) => "Fault found",
-        Some(Level::Warning) => "Needs attention",
-        Some(Level::Note) => "No faults found, see the notes",
-        _ => "No problems found",
-    };
-    let level = findings.first().map_or(Level::Good, |finding| finding.level);
-    ui.add_space(6.0);
-    ui.label(RichText::new(verdict).family(semibold()).size(15.0).color(level_color(ui, level)));
-    for finding in findings {
-        let glyph = match finding.level {
-            Level::Good => CHECK_MARK,
-            Level::Note => INFO,
-            Level::Warning => WARNING,
-            Level::Fault => ERROR,
-        };
-        ui.horizontal_top(|ui| {
-            ui.label(icon(glyph, 14.0).color(level_color(ui, finding.level)));
-            ui.add(egui::Label::new(&finding.text).wrap());
-        });
+fn verdict(level: Level) -> &'static str {
+    match level {
+        Level::Good => "No problems found",
+        Level::Note => "No faults found, see the notes",
+        Level::Warning => "Needs attention",
+        Level::Fault => "Fault found",
     }
 }
 
-fn group_ui(ui: &mut egui::Ui, group: &Group, index: usize) {
-    ui.label(RichText::new(&group.name).family(semibold()).size(16.0));
-    ui.add_space(6.0);
-    egui::Grid::new(index).num_columns(2).min_col_width(130.0).spacing([16.0, 8.0]).show(ui, |ui| {
-        for row in &group.rows {
-            ui.weak(&row.label);
-            ui.horizontal(|ui| {
-                if let Some(used) = row.used {
-                    let (rect, _) = ui.allocate_exact_size(vec2(160.0, 16.0), Sense::hover());
-                    let bar = rect.shrink2(vec2(0.0, 5.0));
-                    ui.painter().rect_filled(bar, 3.0, ui.visuals().extreme_bg_color);
-                    let filled = bar.with_max_x(bar.left() + bar.width() * used.clamp(0.0, 1.0));
-                    ui.painter().rect_filled(filled, 3.0, accent(ui));
-                    ui.add_space(4.0);
-                }
-                ui.label(&row.value);
+/// The findings are sorted, the worst one first.
+fn findings_ui(ui: &mut egui::Ui, findings: &[Finding]) -> Response {
+    let worst = findings.first().map_or(Level::Good, |finding| finding.level);
+    let color = level_color(ui, worst);
+    let panel = egui::Frame::new().fill(color.gamma_multiply(0.12)).corner_radius(6).inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(verdict(worst)).family(semibold()).size(16.0).color(color));
+        for finding in findings {
+            ui.add_space(2.0);
+            ui.horizontal_top(|ui| {
+                ui.label(icon(level_glyph(finding.level), 14.0).color(level_color(ui, finding.level)));
+                ui.add(egui::Label::new(&finding.text).wrap());
             });
-            ui.end_row();
         }
     });
+    panel.response
+}
+
+fn fact_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).small().weak());
+}
+
+/// Number of columns that gives lines of about the same length, instead of a last one with a single value.
+fn balanced_columns(count: usize, most: usize) -> usize {
+    let lines = count.div_ceil(most).max(1);
+    count.div_ceil(lines).max(most.div_ceil(2))
+}
+
+/// Short values side by side, as many as fit.
+fn facts(ui: &mut egui::Ui, rows: &[&Row]) {
+    let columns = balanced_columns(rows.len(), (ui.available_width() / 145.0).clamp(1.0, 4.0) as usize);
+    for line in rows.chunks(columns) {
+        ui.columns(columns, |cells| {
+            for (ui, row) in cells.iter_mut().zip(line) {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                fact_label(ui, &row.label);
+                ui.add(egui::Label::new(RichText::new(&row.value).family(semibold())).wrap());
+            }
+        });
+        ui.add_space(6.0);
+    }
+}
+
+fn wide_fact(ui: &mut egui::Ui, row: &Row) {
+    let Some(used) = row.used else {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            fact_label(ui, &row.label);
+            ui.add(egui::Label::new(RichText::new(&row.value).family(semibold())).wrap());
+        });
+        return;
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&row.label).family(semibold()));
+        // Leaves room for the text in a small window.
+        let width = (ui.available_width() - 210.0).clamp(48.0, 200.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
+        let bar = rect.shrink2(vec2(0.0, 4.0));
+        ui.painter().rect_filled(bar, 4.0, ui.visuals().extreme_bg_color);
+        let filled = bar.with_max_x(bar.left() + bar.width() * used.clamp(0.0, 1.0));
+        ui.painter().rect_filled(filled, 4.0, accent(ui));
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(&row.value).wrap());
+    });
+}
+
+/// Each value with the line of the last minute, and its lowest and highest number.
+fn live_ui(ui: &mut egui::Ui, rows: &[LiveRow]) {
+    let rows: Vec<_> = rows.iter().filter(|row| row.parts.is_none()).collect();
+    if rows.is_empty() {
+        // As high as one line of values, so that the page does not jump.
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::hover());
+        let muted = ui.visuals().weak_text_color();
+        ui.painter().text(rect.left_top(), Align2::LEFT_TOP, "Reading live values…", FontId::proportional(14.0), muted);
+        return;
+    }
+    let columns = balanced_columns(rows.len(), (ui.available_width() / 132.0).clamp(2.0, 6.0) as usize);
+    for line in rows.chunks(columns) {
+        ui.columns(columns, |cells| {
+            for (ui, row) in cells.iter_mut().zip(line) {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                fact_label(ui, row.label);
+                let size = if row.range.is_some() { 18.0 } else { 14.0 };
+                ui.add(egui::Label::new(RichText::new(&row.now).family(semibold()).size(size)).wrap());
+                if let Some(range) = &row.range {
+                    let size = vec2(ui.available_width() - 8.0, 24.0);
+                    figures::sparkline(ui, &row.history, row.scale, size);
+                    fact_label(ui, range);
+                }
+            }
+        });
+        ui.add_space(8.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_are_balanced() {
+        // Count and most columns, then the columns to use.
+        for (count, most, columns) in [(5, 5, 5), (5, 4, 3), (8, 5, 4), (4, 3, 2), (7, 3, 3), (1, 1, 1), (0, 4, 2)] {
+            assert_eq!(balanced_columns(count, most), columns, "{count} values in {most} columns");
+        }
+    }
 }

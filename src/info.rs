@@ -4,11 +4,15 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::ptr::null_mut;
 
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{CM_Get_DevNode_PropertyW, CM_Locate_DevNodeW};
 use windows_sys::Win32::Devices::Display::*;
+use windows_sys::Win32::Foundation::DEVPROPKEY;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_ANY, RegGetValueW};
 use wmi::{Variant, WMIConnection, WMIResult};
 
 use crate::device_test::Test;
+use crate::figures::Figure;
+use crate::sensors::{self, Sensor};
 
 pub struct Section {
     /// Glyph that the icon fonts of both Windows 10 and 11 have.
@@ -27,6 +31,8 @@ pub struct Group {
     pub name: String,
     pub rows: Vec<Row>,
     pub tests: Vec<Test>,
+    pub sensor: Option<Sensor>,
+    pub figure: Option<Figure>,
 }
 
 pub struct Row {
@@ -40,11 +46,21 @@ pub struct Row {
 
 impl Group {
     fn new(name: impl Into<String>) -> Self {
-        Group { name: name.into(), rows: Vec::new(), tests: Vec::new() }
+        Group { name: name.into(), rows: Vec::new(), tests: Vec::new(), sensor: None, figure: None }
     }
 
     fn test(mut self, test: Test) -> Self {
         self.tests.push(test);
+        self
+    }
+
+    fn figure(mut self, figure: Figure) -> Self {
+        self.figure = Some(figure);
+        self
+    }
+
+    fn sensor(mut self, sensor: Sensor) -> Self {
+        self.sensor = Some(sensor);
         self
     }
 
@@ -130,6 +146,9 @@ fn processor() -> Read {
         "SELECT Name, SocketDesignation, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, \
          L2CacheSize, L3CacheSize FROM Win32_Processor",
     )?;
+    // WMI numbers the cache levels from 3.
+    let first_level = query(CIMV2, "SELECT InstalledSize FROM Win32_CacheMemory WHERE Level = 3")?;
+    let first_level = first_level.iter().filter_map(|cache| cache.number("InstalledSize")).reduce(|a, b| a + b);
     let count = |value: Option<u64>| value.map(|n| n.to_string());
     let cache = |kilobytes: Option<u64>| kilobytes.map(|n| memory_text(n * 1024));
     let groups = processors.iter().map(|cpu| {
@@ -137,12 +156,49 @@ fn processor() -> Read {
             .row("Cores", count(cpu.number("NumberOfCores")))
             .row("Threads", count(cpu.number("NumberOfLogicalProcessors")))
             .row("Base speed", cpu.number("MaxClockSpeed").map(|mhz| format!("{} GHz", short(mhz as f64 / 1e3))))
+            .row("L1 cache", cache(first_level))
             .row("L2 cache", cache(cpu.number("L2CacheSize")))
             .row("L3 cache", cache(cpu.number("L3CacheSize")))
             .row("Socket", cpu.text("SocketDesignation"))
+            .row("Identity", Some(processor_identity()))
+            .row("Microcode", microcode())
+            .row("Instruction sets", Some(instruction_sets()))
+            .sensor(Sensor::Processor)
+            .figure(Figure::Processor)
             .test(Test::Processor)
     });
     Ok(groups.collect::<Vec<_>>().into())
+}
+
+fn processor_identity() -> String {
+    let id = std::arch::x86_64::__cpuid(1).eax;
+    let part = |shift: u32, bits: u32| id >> shift & ((1 << bits) - 1);
+    let (family, model) = (part(8, 4), part(4, 4));
+    // The extended parts only count for these families.
+    let full_model = if matches!(family, 6 | 15) { model + (part(16, 4) << 4) } else { model };
+    let full_family = if family == 15 { family + part(20, 8) } else { family };
+    format!("Family {full_family:X}h, model {full_model:X}h, stepping {}", part(0, 4))
+}
+
+/// Windows stores 8 bytes, and the makers disagree on which half has the number.
+fn microcode() -> Option<String> {
+    let revision = registry_number(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "Update Revision")?;
+    let number = if revision >> 32 != 0 { revision >> 32 } else { revision };
+    (number != 0).then(|| format!("{number:X}h"))
+}
+
+fn instruction_sets() -> String {
+    macro_rules! supported {
+        ($($feature:tt $name:literal),*) => {
+            [$((is_x86_feature_detected!($feature), $name)),*]
+        };
+    }
+    let sets = supported!(
+        "sse" "SSE", "sse2" "SSE2", "sse3" "SSE3", "ssse3" "SSSE3", "sse4.1" "SSE4.1", "sse4.2" "SSE4.2", "sse4a" "SSE4A",
+        "avx" "AVX", "avx2" "AVX2", "fma" "FMA3", "avx512f" "AVX-512", "avx512vnni" "AVX-512 VNNI", "avx512bf16" "AVX-512 BF16",
+        "aes" "AES", "sha" "SHA", "bmi1" "BMI1", "bmi2" "BMI2"
+    );
+    sets.iter().filter(|(supported, _)| *supported).map(|(_, name)| *name).collect::<Vec<_>>().join(", ")
 }
 
 fn memory() -> Read {
@@ -152,28 +208,22 @@ fn memory() -> Read {
          DeviceLocator, BankLabel FROM Win32_PhysicalMemory",
     )?;
     let slots = query(CIMV2, "SELECT MemoryDevices, MaxCapacityEx FROM Win32_PhysicalMemoryArray WHERE Use = 3")?;
-    let windows = query(CIMV2, "SELECT TotalVisibleMemorySize, FreePhysicalMemory FROM Win32_OperatingSystem")?;
 
     let kind = |module: &Object| memory_type(module.number("SMBIOSMemoryType")?);
     let installed: u64 = modules.iter().filter_map(|module| module.number("Capacity")).sum();
     let summary = [Some(memory_text(installed)), modules.first().and_then(kind).map(String::from)];
     let summary = summary.into_iter().flatten().collect::<Vec<_>>().join(" ");
 
-    let kilobytes = |name| Some(windows.first()?.number(name)? * 1024);
-    let usage = kilobytes("TotalVisibleMemorySize").zip(kilobytes("FreePhysicalMemory"));
     let slot_count: u64 = slots.iter().filter_map(|array| array.number("MemoryDevices")).sum();
     let maximum: u64 = slots.iter().filter_map(|array| array.number("MaxCapacityEx")).sum();
     let overview = Group::new(summary.clone())
-        .bar(
-            "In use",
-            usage.map(|(total, free)| format!("{} of {}", memory_text(total - free), memory_text(total))),
-            usage.map(|(total, free)| share(total - free, total)),
-        )
         .row("Slots in use", (slot_count > 0).then(|| format!("{} of {slot_count}", modules.len())))
         .row("Maximum", (maximum > 0).then(|| memory_text(maximum * 1024)))
         .test(Test::Memory)
         .test(Test::Memtest)
-        .test(Test::MemoryDiagnostic);
+        .test(Test::MemoryDiagnostic)
+        .sensor(Sensor::Memory)
+        .figure(Figure::Memory { slots: (slot_count as usize).max(modules.len()), modules: modules.len() });
 
     let transfers = |value: Option<u64>| value.filter(|n| *n > 0).map(|n| format!("{n} MT/s"));
     let modules = modules.iter().map(|module| {
@@ -192,34 +242,73 @@ fn memory() -> Read {
 }
 
 fn graphics() -> Read {
-    let adapters = query(CIMV2, "SELECT Name, AdapterRAM, DriverVersion, DriverDate FROM Win32_VideoController")?;
+    let adapters = query(CIMV2, "SELECT Name, AdapterRAM, DriverVersion, DriverDate, PNPDeviceID FROM Win32_VideoController")?;
     let mut adapters: Vec<_> = adapters
         .iter()
         .map(|adapter| {
             let name = adapter.text("Name").unwrap_or("Graphics adapter".into());
             // AdapterRAM is a 32-bit number, so it is wrong from 4 GB up.
-            let memory = driver_memory(&name).or(adapter.number("AdapterRAM")).filter(|bytes| *bytes > 0);
-            (memory, name, adapter)
+            let driver = driver_key(&name);
+            let memory = driver.as_ref().and_then(|key| registry_number(key, "HardwareInformation.qwMemorySize")).or(adapter.number("AdapterRAM")).filter(|bytes| *bytes > 0);
+            // Written like "Version95.7.22.0.50" by NVIDIA.
+            let bios = driver.and_then(|key| registry_text(&key, "HardwareInformation.BiosString"));
+            (memory, name, adapter, bios.map(|bios| bios.trim_start_matches("Version").to_owned()))
         })
         .collect();
     adapters.sort_by_key(|(memory, ..)| std::cmp::Reverse(*memory));
-    let groups = adapters.into_iter().map(|(memory, name, adapter)| {
+    let groups = adapters.into_iter().map(|(memory, name, adapter, bios)| {
+        let device = adapter.text("PNPDeviceID");
+        let (bios, cores, bus) = match sensors::nvidia_facts(&name) {
+            Some((bios, cores, bus)) => (Some(bios), Some(cores.to_string()), Some(format!("{bus} bit"))),
+            None => (bios, None, None),
+        };
         Group::new(name.clone())
             .test(Test::Graphics { name: name.clone() })
-            .test(Test::CardMemtest { name })
+            .test(Test::CardMemtest { name: name.clone() })
+            .sensor(Sensor::Graphics { name })
+            .figure(Figure::Card { memory })
             .row("Dedicated memory", memory.map(memory_text))
+            .row("Memory bus", bus)
+            .row("Cores", cores)
+            .row("PCI Express", device.as_deref().and_then(best_link))
+            .row("Device ID", device.as_deref().and_then(device_id))
+            .row("BIOS", bios)
             .row("Driver version", adapter.text("DriverVersion"))
             .row("Driver date", adapter.text("DriverDate").and_then(|text| date(&text)))
     });
     Ok(groups.collect::<Vec<_>>().into())
 }
 
-/// Dedicated memory that the display driver with this name wrote to the registry.
-fn driver_memory(name: &str) -> Option<u64> {
+/// The parts of "PCI\VEN_10DE&DEV_28E1&SUBSYS_3C9317AA&REV_A1\..." that name the chip and the maker of the card.
+fn device_id(device: &str) -> Option<String> {
+    let part = |name: &str| Some(device.split_once(name)?.1.split(['&', '\\']).next()?.to_owned());
+    let subsystem = part("SUBSYS_").filter(|text| text.len() == 8)?;
+    Some(format!("{}-{}, card {}-{}, revision {}", part("VEN_")?, part("DEV_")?, &subsystem[4..], &subsystem[..4], part("REV_")?))
+}
+
+/// The fastest PCI Express connection that the device can use.
+fn best_link(device: &str) -> Option<String> {
+    let mut node = 0;
+    if unsafe { CM_Locate_DevNodeW(&mut node, wide(device).as_ptr(), 0) } != 0 {
+        return None;
+    }
+    let number = |pid| {
+        // DEVPKEY_PciDevice_... in pciprop.h
+        let fmtid = windows_sys::core::GUID::from_u128(0x3ab22e31_8264_4b4e_9af5_a8d2d8e33e62);
+        let (mut kind, mut value, mut size) = (0, 0u32, 4);
+        let status = unsafe { CM_Get_DevNode_PropertyW(node, &DEVPROPKEY { fmtid, pid }, &mut kind, (&raw mut value).cast(), &mut size, 0) };
+        (status == 0 && value > 0).then_some(value.into())
+    };
+    const MAX_LINK_SPEED: u32 = 11;
+    const MAX_LINK_WIDTH: u32 = 12;
+    Some(sensors::link_text(number(MAX_LINK_SPEED)?, number(MAX_LINK_WIDTH)?))
+}
+
+/// Registry key of the display driver with this name.
+fn driver_key(name: &str) -> Option<String> {
     (0..64)
         .map(|index| format!(r"SYSTEM\CurrentControlSet\Control\Class\{{4d36e968-e325-11ce-bfc1-08002be10318}}\{index:04}"))
         .find(|key| registry_text(key, "DriverDesc").as_deref() == Some(name))
-        .and_then(|key| registry_number(&key, "HardwareInformation.qwMemorySize"))
 }
 
 fn motherboard() -> Read {
@@ -264,6 +353,7 @@ fn storage() -> Read {
             .row("Interface", disk.number("BusType").and_then(bus_name).map(String::from))
             .row("Size", disk.number("Size").map(bytes_text));
         let mut largest: Option<(char, u64)> = None;
+        let mut drive_space: Option<(u64, u64)> = None;
         for partition in &partitions {
             if partition.number("DiskNumber") != number(disk) {
                 continue;
@@ -277,10 +367,13 @@ fn storage() -> Read {
             let system = volume.and_then(|volume| volume.text("FileSystem")).map_or(String::new(), |name| format!(", {name}"));
             let value = format!("{} free of {}{system}", bytes_text(free), bytes_text(total));
             group = group.bar(&letter, Some(value), Some(share(total - free, total)));
+            let (other_free, other_total) = drive_space.unwrap_or_default();
+            drive_space = Some((other_free + free, other_total + total));
             if largest.is_none_or(|(_, most)| free > most) {
                 largest = letter.chars().next().map(|letter| (letter, free));
             }
         }
+        let group = group.figure(Figure::Drive { space: drive_space });
         match number(disk) {
             Some(number) => group.test(Test::Drive { number, volume: largest }),
             None => group,
@@ -330,12 +423,12 @@ fn display() -> Read {
         let mode = mode.filter(|mode| mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE);
         let mode = mode.map(|mode| unsafe { mode.Anonymous.sourceMode });
         let rate = target.refreshRate;
+        let rate = (rate.Denominator > 0).then(|| format!("{:.0} Hz", rate.Numerator as f64 / rate.Denominator as f64));
+        let (width, height) = mode.map_or((16, 9), |mode| (mode.width.max(1), mode.height.max(1)));
         Group::new(name.unwrap_or(fallback.into()))
+            .figure(Figure::Screen { width, height, rate: rate.clone().unwrap_or_default() })
             .row("Resolution", mode.map(|mode| format!("{} × {}", mode.width, mode.height)))
-            .row(
-                "Refresh rate",
-                (rate.Denominator > 0).then(|| format!("{:.0} Hz", rate.Numerator as f64 / rate.Denominator as f64)),
-            )
+            .row("Refresh rate", rate)
             .row("Connection", connection.map(String::from))
             .test(Test::Display { device: wide_text(&source.viewGdiDeviceName) })
     });
@@ -359,6 +452,7 @@ fn network() -> Read {
         let address = addresses.iter().find(|address| address.number("Index") == index);
         let name = adapter.text("Name");
         let group = Group::new(adapter.text("NetConnectionID").or(name.clone()).unwrap_or("Network adapter".into()))
+            .figure(Figure::Network { connected })
             .row("Status", Some(if connected { "Connected" } else { "Not connected" }.into()))
             .row("Adapter", name)
             // A disconnected adapter reports a meaningless speed.
@@ -651,6 +745,13 @@ mod tests {
             report(&sections),
             "Storage\n- SSD | Size: 1 TB | C: 5 GB free\n\nNetwork\n- Ethernet | Status: Connected"
         );
+    }
+
+    #[test]
+    fn device_ids() {
+        let id = device_id(r"PCI\VEN_10DE&DEV_28E1&SUBSYS_3C9317AA&REV_A1\4&33C0228B&0&0009");
+        assert_eq!(id.as_deref(), Some("10DE-28E1, card 17AA-3C93, revision A1"));
+        assert_eq!(device_id(r"ROOT\DISPLAY\0000"), None);
     }
 
     /// `cargo test -- --ignored --nocapture` prints what this computer reports.
