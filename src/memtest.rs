@@ -16,6 +16,7 @@ use windows_sys::Win32::System::Threading::*;
 
 use crate::device_test::{Finding, Level, compile, open_card, thread_count};
 use crate::info::memory_text;
+use crate::stress::Limits;
 
 /// Shared between the window and a running test.
 #[derive(Default)]
@@ -23,6 +24,8 @@ pub struct Control {
     pub stop: AtomicBool,
     /// What the test is doing now, for the window.
     pub status: Mutex<String>,
+    /// Only for stress tests.
+    pub limits: Limits,
 }
 
 impl Control {
@@ -110,7 +113,7 @@ impl<'a> Progress<'a> {
     }
 }
 
-fn duration_text(seconds: u64) -> String {
+pub fn duration_text(seconds: u64) -> String {
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") }
 }
