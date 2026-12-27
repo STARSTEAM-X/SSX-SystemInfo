@@ -4,6 +4,7 @@ mod info;
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
@@ -13,6 +14,8 @@ use eframe::egui::{
 use info::{Group, Section};
 
 const REFRESH: &str = "\u{E72C}";
+const COPY: &str = "\u{E8C8}";
+const CHECK_MARK: &str = "\u{E73E}";
 
 fn main() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
@@ -30,7 +33,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             install_fonts(&cc.egui_ctx);
             install_theme(&cc.egui_ctx);
-            let mut app = App { sections: Vec::new(), selected: 0, scan: None };
+            let mut app = App { sections: Vec::new(), selected: 0, scan: None, copied: None };
             app.refresh(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
@@ -119,6 +122,7 @@ struct App {
     sections: Vec<Section>,
     selected: usize,
     scan: Option<Receiver<Vec<Section>>>,
+    copied: Option<Instant>,
 }
 
 impl App {
@@ -133,6 +137,26 @@ impl App {
         self.scan = Some(receiver);
     }
 
+    fn copy_button(&mut self, ui: &mut egui::Ui) {
+        const FEEDBACK: Duration = Duration::from_secs(2);
+        let left = self.copied.and_then(|time| FEEDBACK.checked_sub(time.elapsed()));
+        if let Some(left) = left {
+            ui.ctx().request_repaint_after(left);
+        }
+        let (glyph, label) = if left.is_some() { (CHECK_MARK, "Copied") } else { (COPY, "Copy specs") };
+        let button = egui::Button::new((icon(glyph, 14.0), label))
+            .min_size(vec2(ui.available_width(), 34.0))
+            .corner_radius(6);
+        let response = ui
+            .add_enabled(!self.sections.is_empty(), button)
+            .on_hover_text("Leaves out the computer name, IP and MAC addresses");
+        if response.clicked() {
+            ui.ctx().copy_text(info::report(&self.sections));
+            self.copied = Some(Instant::now());
+            ui.ctx().request_repaint(); // This frame already drew the old label.
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let scanning = self.scan.is_some();
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
@@ -144,6 +168,7 @@ impl App {
             if clicked || (!scanning && ui.input(|input| input.key_pressed(egui::Key::F5))) {
                 self.refresh(ui.ctx());
             }
+            self.copy_button(ui);
             ui.add_space(8.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
