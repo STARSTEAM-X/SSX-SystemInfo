@@ -14,6 +14,7 @@ use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetTh
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::*;
 
+use crate::benchmark::Speed;
 use crate::device_test::{Finding, Level, compile, open_card, thread_count};
 use crate::info::memory_text;
 use crate::stress::Limits;
@@ -26,10 +27,12 @@ pub struct Control {
     pub status: Mutex<String>,
     /// Only for stress tests.
     pub limits: Limits,
+    /// Results of a speed test so far.
+    pub speeds: Mutex<Vec<Speed>>,
 }
 
 impl Control {
-    fn stopped(&self) -> bool {
+    pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
 }
