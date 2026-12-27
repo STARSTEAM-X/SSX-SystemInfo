@@ -148,6 +148,45 @@ fn sampler(sensor: &Sensor) -> Sampler {
     }
 }
 
+/// What a stress test has to know. A value that the device does not report is None.
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub celsius: Option<f64>,
+    pub megahertz: Option<f64>,
+    pub watt: Option<f64>,
+    /// The device says itself that it is slower because of heat.
+    pub limited_by_heat: bool,
+}
+
+/// Reads the device each time it is called. Usage and speed are averages since the last call.
+pub fn probe(sensor: &Sensor) -> impl FnMut() -> Sample + use<> {
+    let mut read = sampler(sensor);
+    move || {
+        let readings = read();
+        let number = |labels: [&str; 2]| {
+            readings.iter().find_map(|(label, value)| match value {
+                Value::Number(number, _) if labels.contains(label) => Some(*number),
+                _ => None,
+            })
+        };
+        Sample {
+            celsius: number([TEMPERATURE, TEMPERATURE]),
+            megahertz: number([AVERAGE_SPEED, CORE_SPEED]),
+            watt: number([CHIP_POWER, POWER]),
+            limited_by_heat: readings.iter().any(|(label, value)| *label == LIMITED_BY && matches!(value, Value::Text(text) if text.contains(HEAT))),
+        }
+    }
+}
+
+// Labels that `probe` looks for.
+const TEMPERATURE: &str = "Temperature";
+const AVERAGE_SPEED: &str = "Speed, average";
+const CORE_SPEED: &str = "Core speed";
+const CHIP_POWER: &str = "Power of the whole chip";
+const POWER: &str = "Power";
+const LIMITED_BY: &str = "Speed limited by";
+const HEAT: &str = "temperature";
+
 // ---------------------------------------------------------------- Processor
 
 fn processor() -> Sampler {
@@ -181,19 +220,19 @@ fn processor() -> Sampler {
         let average = speeds.iter().find(|(name, _)| *name == "_Total").map(|(_, speed)| *speed);
         // The other instances are "0,_Total" for a socket and "0,3" for a thread.
         let fastest = speeds.iter().filter(|(name, _)| !name.contains("_Total")).map(|(_, speed)| *speed).reduce(f64::max);
-        readings.extend(average.map(|speed| ("Speed, average", Value::Number(speed, Unit::Megahertz))));
+        readings.extend(average.map(|speed| (AVERAGE_SPEED, Value::Number(speed, Unit::Megahertz))));
         readings.extend(fastest.map(|speed| ("Speed, fastest thread", Value::Number(speed, Unit::Megahertz))));
 
         let log = amd.as_ref().map(|(amd, index)| amd.log(*index)).unwrap_or_default();
         match log.get(AMD_CPU_TEMPERATURE) {
-            Some(celsius) => readings.push(("Temperature", Value::Number(celsius, Unit::Celsius))),
+            Some(celsius) => readings.push((TEMPERATURE, Value::Number(celsius, Unit::Celsius))),
             None => {
                 // In Kelvin. Belongs to a place on the motherboard that its maker chose, not to the processor itself.
                 let hottest = zones.iter().map(|(_, kelvin)| kelvin - 273.15).filter(|celsius| *celsius > 0.0).reduce(f64::max);
                 readings.extend(hottest.map(|celsius| ("Thermal zone of the board", Value::Number(celsius, Unit::Celsius))));
             }
         }
-        readings.extend(log.get(AMD_CHIP_POWER).map(|watt| ("Power of the whole chip", Value::Number(watt, Unit::Watt))));
+        readings.extend(log.get(AMD_CHIP_POWER).map(|watt| (CHIP_POWER, Value::Number(watt, Unit::Watt))));
         readings
     })
 }
@@ -240,12 +279,13 @@ fn graphics(name: &str) -> Sampler {
 
         let mut readings = Readings::new();
         let mut add = |label, value: Option<f64>, unit| readings.extend(value.map(|value| (label, Value::Number(value, unit))));
-        add("Usage", Some(engine_usage(&engines, &adapter.counter_name)), Unit::Percent);
-        add("Temperature", positive(kernel.Temperature as f64 / 10.0), Unit::Celsius);
+        let usage = engine_usage(&engines, &adapter.counter_name);
+        add("Usage", Some(usage), Unit::Percent);
+        add(TEMPERATURE, positive(kernel.Temperature as f64 / 10.0), Unit::Celsius);
         add("Hot spot", log.get(AMD_HOT_SPOT), Unit::Celsius);
         add("Memory temperature", log.get(AMD_MEMORY_TEMPERATURE), Unit::Celsius);
         let core = nvidia.and_then(|card| card.number(c"nvmlDeviceGetClockInfo", Some(0))).or(log.get(AMD_CORE_CLOCK));
-        add("Core speed", core.or_else(|| positive(adapter.core_hertz() / 1e6)), Unit::Megahertz);
+        add(CORE_SPEED, core.or_else(|| positive(adapter.core_hertz() / 1e6)), Unit::Megahertz);
         let clock = nvidia.and_then(|card| card.number(c"nvmlDeviceGetClockInfo", Some(2))).or(log.get(AMD_MEMORY_CLOCK));
         // Some drivers report a few kHz here, which is not a speed.
         add("Memory speed", clock.or(Some(kernel.MemoryFrequency as f64 / 1e6).filter(|mhz| *mhz > 50.0)), Unit::Megahertz);
@@ -253,12 +293,12 @@ fn graphics(name: &str) -> Sampler {
         add("Memory in use", used, Unit::Bytes);
         // For integrated graphics this is the power of the whole chip, which the processor shows.
         let own_power = log.get(AMD_CHIP_POWER).filter(|_| log.get(AMD_CPU_TEMPERATURE).is_none());
-        add("Power", nvidia.and_then(|card| card.number(c"nvmlDeviceGetPowerUsage", None)).map(|mw| mw / 1e3).or(own_power), Unit::Watt);
+        add(POWER, nvidia.and_then(|card| card.number(c"nvmlDeviceGetPowerUsage", None)).map(|mw| mw / 1e3).or(own_power), Unit::Watt);
         add("Fan", positive(kernel.FanRPM.into()), Unit::Rpm);
         if let Some(card) = nvidia {
             let link = card.number(c"nvmlDeviceGetCurrPcieLinkGeneration", None).zip(card.number(c"nvmlDeviceGetCurrPcieLinkWidth", None));
             readings.extend(link.map(|(generation, width)| ("PCI Express now", Value::Text(link_text(generation as u64, width as u64)))));
-            readings.extend(card.limits().map(|bits| ("Speed limited by", Value::Text(limit_text(bits)))));
+            readings.extend(card.limits().map(|bits| (LIMITED_BY, Value::Text(limit_text(bits, usage)))));
         }
         readings
     })
@@ -281,9 +321,9 @@ fn engine_usage(engines: &[(String, f64)], card: &str) -> f64 {
 }
 
 /// The reasons that NVIDIA gives for not running faster.
-fn limit_text(bits: u64) -> String {
+fn limit_text(bits: u64, usage: f64) -> String {
     const REASONS: [(u64, &str); 5] = [
-        (0x20 | 0x40, "temperature"),
+        (0x20 | 0x40, HEAT),
         (0x04, "power limit"),
         (0x08 | 0x80, "hardware protection"),
         (0x200 | 0x400, "voltage"),
@@ -292,6 +332,8 @@ fn limit_text(bits: u64) -> String {
     let reasons: Vec<_> = REASONS.iter().filter(|(mask, _)| bits & mask != 0).map(|(_, reason)| *reason).collect();
     match (reasons.is_empty(), bits & 1 != 0) {
         (false, _) => reasons.join(", "),
+        // Some drivers also report this at full load, where it cannot be true.
+        (true, true) if usage > 50.0 => "unknown".into(),
         (true, true) => "nothing, it is idle".into(),
         (true, false) => "nothing".into(),
     }
@@ -359,6 +401,16 @@ impl Drop for Adapter {
 
 fn luid_text(luid: LUID) -> String {
     format!("luid_0x{:08X}_0x{:08X}", luid.HighPart, luid.LowPart)
+}
+
+/// Whether the graphics are part of the processor, and get as hot as it may.
+pub fn is_integrated(name: &str) -> bool {
+    let Some(adapter) = Adapter::open(name) else { return false };
+    let shares_sensors = |amd: Amd| {
+        amd.adapters().iter().any(|(index, bus)| *bus == adapter.bus && amd.log(*index).get(AMD_CPU_TEMPERATURE).is_some())
+    };
+    // Those of Intel are always on the first bus, where a separate card cannot be.
+    adapter.bus == 0 || Amd::load().is_some_and(shares_sensors)
 }
 
 /// Facts that only the driver of NVIDIA knows: BIOS version, cores and bits of the memory bus.
@@ -663,10 +715,11 @@ mod tests {
 
     #[test]
     fn explains_what_limits_the_speed() {
-        assert_eq!(limit_text(0), "nothing");
-        assert_eq!(limit_text(1), "nothing, it is idle");
-        assert_eq!(limit_text(0x04), "power limit");
-        assert_eq!(limit_text(0x04 | 0x40), "temperature, power limit");
+        assert_eq!(limit_text(0, 99.0), "nothing");
+        assert_eq!(limit_text(1, 4.0), "nothing, it is idle");
+        assert_eq!(limit_text(1, 99.0), "unknown");
+        assert_eq!(limit_text(0x04, 99.0), "power limit");
+        assert_eq!(limit_text(0x04 | 0x40, 99.0), "temperature, power limit");
     }
 
     #[test]

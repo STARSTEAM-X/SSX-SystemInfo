@@ -3,9 +3,12 @@
 mod device_test;
 mod figures;
 mod info;
+mod log;
 mod memtest;
 mod sensors;
+mod stress;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -19,8 +22,10 @@ use eframe::egui::{
 };
 use device_test::{Finding, Level, Test};
 use info::{Group, Row, Section};
+use log::Log;
 use memtest::Control;
 use sensors::{LiveRow, Monitor};
+use stress::Limits;
 
 const REFRESH: &str = "\u{E72C}";
 const COPY: &str = "\u{E8C8}";
@@ -30,6 +35,7 @@ const STOP: &str = "\u{E71A}";
 const WARNING: &str = "\u{E7BA}";
 const ERROR: &str = "\u{E783}";
 const INFO: &str = "\u{E946}";
+const DOCUMENT: &str = "\u{E8A5}";
 
 fn main() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
@@ -168,10 +174,50 @@ struct App {
     running: Option<RunningTest>,
     screen_test: Option<ScreenTest>,
     findings: HashMap<Place, Vec<Finding>>,
+    stress: StressOptions,
     /// The test that ended in this frame, to bring its result into view.
     finished: Option<Place>,
     /// Live values of the section on screen. Reading only those lets the graphics card of a laptop sleep.
     monitor: Option<(usize, Arc<Monitor>)>,
+}
+
+/// What the user chose for the stress tests.
+struct StressOptions {
+    minutes: Cell<u64>,
+    processor_celsius: Cell<u32>,
+    card_celsius: Cell<u32>,
+}
+
+impl Default for StressOptions {
+    fn default() -> Self {
+        // Most processors slow down between 95 and 105 °C, most graphics cards between 83 and 95 °C.
+        StressOptions { minutes: Cell::new(5), processor_celsius: Cell::new(95), card_celsius: Cell::new(90) }
+    }
+}
+
+impl StressOptions {
+    fn celsius(&self, test: &Test) -> &Cell<u32> {
+        if matches!(test, Test::CardStress { integrated: false, .. }) { &self.card_celsius } else { &self.processor_celsius }
+    }
+
+    fn show(&self, ui: &mut egui::Ui, test: &Test, place: Place) {
+        fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, id: (Place, &str), value: &Cell<T>, options: &[T], text: impl Fn(T) -> String) {
+            let mut selected = value.get();
+            egui::ComboBox::from_id_salt(id).width(76.0).selected_text(text(selected)).show_ui(ui, |ui| {
+                for option in options {
+                    ui.selectable_value(&mut selected, *option, text(*option));
+                }
+            });
+            value.set(selected);
+        }
+        ui.horizontal(|ui| {
+            ui.weak("Run for");
+            let minutes = |minutes| if minutes == 60 { "1 hour".into() } else { format!("{minutes} min") };
+            choice(ui, (place, "time"), &self.minutes, &[1, 5, 15, 30, 60], minutes);
+            ui.weak("and stop at");
+            choice(ui, (place, "heat"), self.celsius(test), &[75, 80, 85, 90, 95, 100], |celsius| format!("{celsius} °C"));
+        });
+    }
 }
 
 struct RunningTest {
@@ -219,12 +265,15 @@ impl App {
 
     fn run_test(&mut self, ctx: &egui::Context, place: Place) {
         let Some(test) = self.test(place).cloned() else { return };
+        let groups = self.sections[place.0].details.iter().flat_map(|details| &details.groups);
+        let device = groups.map(|group| group.name.clone()).nth(place.1).unwrap_or_default();
         let (sender, findings) = channel();
-        let control = Arc::new(Control::default());
+        let limits = Limits { minutes: self.stress.minutes.get(), celsius: self.stress.celsius(&test).get() };
+        let control = Arc::new(Control { limits, ..Default::default() });
         self.running = Some(RunningTest { place, control: control.clone(), findings });
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            _ = sender.send(test.run(&control));
+            _ = sender.send(test.run_logged(&device, &control, Log::open()));
             ctx.request_repaint();
         });
     }
@@ -289,11 +338,7 @@ impl App {
             ui.ctx().request_repaint_after(left);
         }
         let (glyph, label) = if left.is_some() { (CHECK_MARK, "Copied") } else { (COPY, "Copy specs") };
-        let button = egui::Button::new((icon(glyph, 14.0), label))
-            .min_size(vec2(ui.available_width(), 34.0))
-            .corner_radius(6);
-        let response = ui
-            .add_enabled(!self.sections.is_empty(), button)
+        let response = side_button(ui, !self.sections.is_empty(), glyph, label)
             .on_hover_text("Leaves out the computer name, IP and MAC addresses");
         if response.clicked() {
             ui.ctx().copy_text(info::report(&self.sections));
@@ -307,14 +352,16 @@ impl App {
         let ready = !scanning && self.testing().is_none();
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             let label = if scanning { "Reading system…" } else { "Refresh (F5)" };
-            let button = egui::Button::new((icon(REFRESH, 14.0), label))
-                .min_size(vec2(ui.available_width(), 34.0))
-                .corner_radius(6);
-            let clicked = ui.add_enabled(ready, button).clicked();
+            let clicked = side_button(ui, ready, REFRESH, label).clicked();
             if clicked || (ready && ui.input(|input| input.key_pressed(egui::Key::F5))) {
                 self.refresh(ui.ctx());
             }
             self.copy_button(ui);
+            let log = log::path();
+            let button = side_button(ui, log.is_some(), DOCUMENT, "Open test log");
+            if let Some(path) = log.filter(|_| button.clicked()) {
+                device_test::open(path.as_os_str());
+            }
             ui.add_space(8.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -373,6 +420,12 @@ impl eframe::App for App {
     }
 }
 
+fn side_button(ui: &mut egui::Ui, enabled: bool, glyph: &str, label: &str) -> Response {
+    let button =
+        egui::Button::new((icon(glyph, 14.0), label)).min_size(vec2(ui.available_width(), 34.0)).corner_radius(6);
+    ui.add_enabled(enabled, button)
+}
+
 fn section_row(ui: &mut egui::Ui, section: &Section, tested: Option<Level>, selected: bool) -> Response {
     let summary = section.details.as_ref().map_or("Could not be read", |details| &details.summary);
     let (rect, response) =
@@ -405,7 +458,7 @@ fn section_row(ui: &mut egui::Ui, section: &Section, tested: Option<Level>, sele
     }
 
     response.widget_info(|| {
-        let result = tested.map_or("", verdict);
+        let result = tested.map_or("", Level::verdict);
         WidgetInfo::selected(Role::Button, true, selected, format!("{} {summary} {result}", section.title))
     });
     response
@@ -494,7 +547,7 @@ impl App {
         ui.add_space(8.0);
         let running = self.running.as_ref().filter(|running| running.place == place);
         let stopping = running.is_some_and(|running| running.control.stop.load(Ordering::Relaxed));
-        let can_stop = running.is_some() && test.is_endless();
+        let can_stop = running.is_some() && test.is_long();
         let clicked = ui.horizontal(|ui| {
             let (glyph, label) = match (self.testing() == Some(place), can_stop) {
                 (true, true) if stopping => (STOP, "Stopping…"),
@@ -516,7 +569,17 @@ impl App {
                     let status = running.control.status.lock().unwrap().clone();
                     ui.add(egui::Label::new(if status.is_empty() { test.about() } else { status }).wrap());
                 }
-                None => _ = ui.add(egui::Label::new(RichText::new(test.about()).weak()).wrap()),
+                None => {
+                    let about = egui::Label::new(RichText::new(test.about()).weak()).wrap();
+                    if test.is_stress() {
+                        ui.vertical(|ui| {
+                            ui.add(about);
+                            self.stress.show(ui, test, place);
+                        });
+                    } else {
+                        ui.add(about);
+                    }
+                }
             }
             response.clicked()
         });
@@ -535,22 +598,13 @@ impl App {
     }
 }
 
-fn verdict(level: Level) -> &'static str {
-    match level {
-        Level::Good => "No problems found",
-        Level::Note => "No faults found, see the notes",
-        Level::Warning => "Needs attention",
-        Level::Fault => "Fault found",
-    }
-}
-
 /// The findings are sorted, the worst one first.
 fn findings_ui(ui: &mut egui::Ui, findings: &[Finding]) -> Response {
     let worst = findings.first().map_or(Level::Good, |finding| finding.level);
     let color = level_color(ui, worst);
     let panel = egui::Frame::new().fill(color.gamma_multiply(0.12)).corner_radius(6).inner_margin(12).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(verdict(worst)).family(semibold()).size(16.0).color(color));
+        ui.label(RichText::new(worst.verdict()).family(semibold()).size(16.0).color(color));
         for finding in findings {
             ui.add_space(2.0);
             ui.horizontal_top(|ui| {

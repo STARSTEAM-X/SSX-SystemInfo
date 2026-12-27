@@ -166,6 +166,7 @@ fn processor() -> Read {
             .sensor(Sensor::Processor)
             .figure(Figure::Processor)
             .test(Test::Processor)
+            .test(Test::Stress)
     });
     Ok(groups.collect::<Vec<_>>().into())
 }
@@ -265,6 +266,7 @@ fn graphics() -> Read {
         Group::new(name.clone())
             .test(Test::Graphics { name: name.clone() })
             .test(Test::CardMemtest { name: name.clone() })
+            .test(Test::CardStress { integrated: sensors::is_integrated(&name), name: name.clone() })
             .sensor(Sensor::Graphics { name })
             .figure(Figure::Card { memory })
             .row("Dedicated memory", memory.map(memory_text))

@@ -27,7 +27,9 @@ use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
 use crate::info::{CIMV2, STORAGE, bytes_text, memory_text, query, wide, wide_text};
+use crate::log::Log;
 use crate::memtest::{self, Control};
+use crate::stress;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -40,6 +42,17 @@ pub enum Level {
     Fault,
 }
 
+impl Level {
+    pub fn verdict(self) -> &'static str {
+        match self {
+            Level::Good => "No problems found",
+            Level::Note => "No faults found, see the notes",
+            Level::Warning => "Needs attention",
+            Level::Fault => "Fault found",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Finding {
     pub level: Level,
@@ -49,12 +62,14 @@ pub struct Finding {
 #[derive(Clone)]
 pub enum Test {
     Processor,
+    Stress,
     Memory,
     Memtest,
     /// The tool of Windows, which tests all memory during a restart.
     MemoryDiagnostic,
     Graphics { name: String },
     CardMemtest { name: String },
+    CardStress { name: String, integrated: bool },
     /// Everything in Device Manager, plus crashes.
     Computer,
     /// The volume is a letter and its free bytes.
@@ -68,20 +83,28 @@ impl Test {
     pub fn label(&self) -> &'static str {
         match self {
             Test::Memtest | Test::CardMemtest { .. } => "Memtest",
+            Test::Stress | Test::CardStress { .. } => "Stress test",
             Test::MemoryDiagnostic => "Full test",
             _ => "Test",
         }
     }
 
-    /// Runs until the user stops it.
-    pub fn is_endless(&self) -> bool {
-        matches!(self, Test::Memtest | Test::CardMemtest { .. })
+    /// Runs so long that the user can stop it.
+    pub fn is_long(&self) -> bool {
+        matches!(self, Test::Memtest | Test::CardMemtest { .. }) || self.is_stress()
+    }
+
+    /// Has a time and a temperature at which it stops.
+    pub fn is_stress(&self) -> bool {
+        matches!(self, Test::Stress | Test::CardStress { .. })
     }
 
     /// What the test does, to show before it starts.
     pub fn about(&self) -> String {
         match self {
             Test::Processor => "Calculates on every thread for 5 seconds.".into(),
+            Test::Stress => "Runs every thread at full power. The computer gets hot and loud.".into(),
+            Test::CardStress { .. } => "Runs this card at full power. The computer gets hot and loud.".into(),
             Test::Memory => "Fills half of the free memory and reads it back.".into(),
             Test::Memtest => "Tests almost all free memory until you stop it. Close other programs first.".into(),
             Test::MemoryDiagnostic => "Opens Windows Memory Diagnostic, to test all memory during a restart.".into(),
@@ -97,10 +120,51 @@ impl Test {
         }
     }
 
-    pub fn run(&self, control: &Control) -> Vec<Finding> {
+    /// Runs the test and writes its course and result to the log.
+    pub fn run_logged(&self, device: &str, control: &Control, mut log: Log) -> Vec<Finding> {
+        let limits = control.limits;
+        let options = match self.is_stress() {
+            true => format!(", {} min, stops at {} °C", limits.minutes, limits.celsius),
+            false => String::new(),
+        };
+        log.write("START", &format!("{}, {device}{options}", self.label()));
+        // A crash during a stress test is the reason to look into the log, so that has every second.
+        let interval = Duration::from_secs(if self.is_stress() { 1 } else { 10 });
+        let mut findings = std::thread::scope(|scope| {
+            let test = scope.spawn(|| self.run(control));
+            let (mut last, mut written) = (Instant::now(), String::new());
+            while !test.is_finished() {
+                std::thread::sleep(Duration::from_millis(50));
+                if last.elapsed() < interval {
+                    continue;
+                }
+                last = Instant::now();
+                let status = control.status.lock().map(|status| status.clone()).unwrap_or_default();
+                if status != written {
+                    log.write("", &status);
+                    written = status;
+                }
+            }
+            test.join().unwrap_or_else(|_| {
+                let text = "The test ended because of an error in this program, so it says nothing about the device.";
+                vec![Finding { level: Level::Warning, text: text.into() }]
+            })
+        });
+        log.write("RESULT", findings.first().map_or(Level::Good, |finding| finding.level).verdict());
+        for finding in &findings {
+            log.write("", &format!("{:?}: {}", finding.level, finding.text));
+        }
+        if let Some(error) = log.error() {
+            findings.push(Finding { level: Level::Note, text: format!("Could not write the log: {error}") });
+        }
+        findings
+    }
+
+    fn run(&self, control: &Control) -> Vec<Finding> {
         let mut report = Report(Vec::new());
         match self {
             Test::Processor => processor(&mut report),
+            Test::Stress => report.0 = stress::processor(control),
             Test::Memory => memory(&mut report),
             Test::Memtest => report.0 = memtest::memory(control),
             Test::MemoryDiagnostic => {
@@ -109,6 +173,10 @@ impl Test {
             }
             Test::Graphics { name } => graphics(&mut report, name),
             Test::CardMemtest { name } => match memtest::card(name, control) {
+                Ok(findings) => report.0 = findings,
+                Err(error) => card_error(&mut report, error),
+            },
+            Test::CardStress { name, .. } => match stress::card(name, control) {
                 Ok(findings) => report.0 = findings,
                 Err(error) => card_error(&mut report, error),
             },
@@ -196,7 +264,7 @@ fn processor(report: &mut Report) {
 }
 
 /// Integer and floating point work with the same result every time on a healthy processor.
-fn calculation() -> u64 {
+pub fn calculation() -> u64 {
     let (mut x, mut y) = (black_box(0x9E37_79B9_7F4A_7C15_u64), black_box(1.0_f64));
     for _ in 0..200_000 {
         x ^= x << 13;
@@ -268,10 +336,15 @@ fn diagnostic_result(report: &mut Report) -> Checked {
     Ok(())
 }
 
+/// Opens a program, or a file with the program that the user chose for it.
+pub fn open(target: &std::ffi::OsStr) -> bool {
+    let target: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(target).chain([0]).collect();
+    let result = unsafe { ShellExecuteW(null_mut(), null(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    result as usize > 32
+}
+
 fn open_memory_diagnostic(report: &mut Report) -> Checked {
-    let tool = wide("mdsched.exe");
-    let result = unsafe { ShellExecuteW(null_mut(), null(), tool.as_ptr(), null(), null(), SW_SHOWNORMAL) };
-    if result as usize <= 32 {
+    if !open("mdsched.exe".as_ref()) {
         return Err(std::io::Error::last_os_error().into());
     }
     report.note("Choose in the window of Windows when to restart. Afterwards, Test shows the result here.");
@@ -1031,6 +1104,21 @@ mod tests {
     }
 
     #[test]
+    fn a_test_is_logged_from_start_to_result() {
+        let folder = std::env::temp_dir().join(format!("ssx-systeminfo-run-log-{}", std::process::id()));
+        // A drive without a volume is only looked up, so this is quick and changes nothing.
+        let test = Test::Drive { number: 9999, volume: None };
+        let findings = test.run_logged("Drive X", &Control::default(), Log::open_in(&folder));
+        let text = std::fs::read_to_string(folder.join("tests.txt")).unwrap();
+        let lines: Vec<_> = text.lines().map(|line| line[19..].trim_start()).collect();
+        assert_eq!(lines[0], "START   Test, Drive X");
+        assert_eq!(lines[1], format!("RESULT  {}", findings[0].level.verdict()));
+        assert_eq!(lines.len(), 2 + findings.len());
+        assert!(lines[2].starts_with(&format!("{:?}: ", findings[0].level)));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn a_part_that_cannot_run_is_not_silent() {
         let (level, text) = single(|report| report.part("the memory", Err("access denied".into())));
         assert_eq!((level, text.as_str()), (Level::Warning, "Could not check the memory: access denied"));
@@ -1049,7 +1137,7 @@ mod tests {
             for group in section.details.iter().flat_map(|details| &details.groups) {
                 for test in group.tests.iter().filter(|test| !matches!(test, Test::MemoryDiagnostic)) {
                     let (start, control) = (Instant::now(), std::sync::Arc::new(Control::default()));
-                    if test.is_endless() {
+                    if test.is_long() {
                         let control = control.clone();
                         std::thread::spawn(move || {
                             std::thread::sleep(Duration::from_secs(20));
