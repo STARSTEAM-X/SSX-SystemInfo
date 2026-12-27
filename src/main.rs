@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 
+mod device_test;
 mod info;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -11,11 +13,16 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontFamily, FontId, Layout, Response, RichText, Role, Sense,
     Stroke, StrokeKind, TextStyle, Theme, WidgetInfo, pos2, vec2,
 };
+use device_test::{Finding, Level, Test};
 use info::{Group, Section};
 
 const REFRESH: &str = "\u{E72C}";
 const COPY: &str = "\u{E8C8}";
 const CHECK_MARK: &str = "\u{E73E}";
+const PLAY: &str = "\u{E768}";
+const WARNING: &str = "\u{E7BA}";
+const ERROR: &str = "\u{E783}";
+const INFO: &str = "\u{E946}";
 
 fn main() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
@@ -33,7 +40,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             install_fonts(&cc.egui_ctx);
             install_theme(&cc.egui_ctx);
-            let mut app = App { sections: Vec::new(), selected: 0, scan: None, copied: None };
+            let mut app = App::default();
             app.refresh(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
@@ -112,17 +119,43 @@ fn accent(ui: &egui::Ui) -> Color32 {
     }
 }
 
+fn level_color(ui: &egui::Ui, level: Level) -> Color32 {
+    match (level, ui.visuals().dark_mode) {
+        (Level::Good, _) => accent(ui),
+        (Level::Note, _) => ui.visuals().weak_text_color(),
+        (Level::Warning, true) => Color32::from_rgb(0xF5, 0xB8, 0x3D),
+        (Level::Warning, false) => Color32::from_rgb(0x85, 0x54, 0x00),
+        (Level::Fault, true) => Color32::from_rgb(0xFF, 0x7B, 0x76),
+        (Level::Fault, false) => Color32::from_rgb(0xB7, 0x1C, 0x1C),
+    }
+}
+
 fn icon(glyph: &str, size: f32) -> RichText {
     RichText::new(glyph).family(icons()).size(size)
 }
 
 // ---------------------------------------------------------------- App
 
+/// Index of a section, and of a group in it.
+type Place = (usize, usize);
+
+#[derive(Default)]
 struct App {
     sections: Vec<Section>,
     selected: usize,
     scan: Option<Receiver<Vec<Section>>>,
     copied: Option<Instant>,
+    /// One test at a time, because two would disturb each other's result.
+    running: Option<(Place, Receiver<Vec<Finding>>)>,
+    screen_test: Option<ScreenTest>,
+    findings: HashMap<Place, Vec<Finding>>,
+}
+
+struct ScreenTest {
+    place: Place,
+    monitor: Option<usize>,
+    /// 0 shows the instructions, then one step per color.
+    step: usize,
 }
 
 impl App {
@@ -135,6 +168,77 @@ impl App {
             ctx.request_repaint();
         });
         self.scan = Some(receiver);
+    }
+
+    fn testing(&self) -> Option<Place> {
+        let running = self.running.as_ref().map(|(place, _)| *place);
+        running.or(self.screen_test.as_ref().map(|test| test.place))
+    }
+
+    fn test(&self, (section, group): Place) -> Option<&Test> {
+        self.sections.get(section)?.details.as_ref().ok()?.groups.get(group)?.test.as_ref()
+    }
+
+    fn start_test(&mut self, ctx: &egui::Context, place: Place) {
+        self.findings.remove(&place);
+        if let Some(Test::Display { device }) = self.test(place) {
+            self.screen_test = Some(ScreenTest { place, monitor: device_test::monitor_index(device), step: 0 });
+        } else {
+            self.run_test(ctx, place);
+        }
+    }
+
+    fn run_test(&mut self, ctx: &egui::Context, place: Place) {
+        let Some(test) = self.test(place).cloned() else { return };
+        let (sender, receiver) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            _ = sender.send(test.run());
+            ctx.request_repaint();
+        });
+        self.running = Some((place, receiver));
+    }
+
+    /// Fills one screen with a color, until the user has seen all of them.
+    fn screen_test(&mut self, ctx: &egui::Context) {
+        const COLORS: [Color32; 5] = [
+            Color32::from_rgb(255, 0, 0),
+            Color32::from_rgb(0, 255, 0),
+            Color32::from_rgb(0, 0, 255),
+            Color32::WHITE,
+            Color32::BLACK,
+        ];
+        let Some(test) = &mut self.screen_test else { return };
+        let window = egui::ViewportBuilder::default().with_title("SSX SystemInfo screen test");
+        let window = match test.monitor {
+            Some(index) => window.with_monitor(index),
+            None => window.with_fullscreen(true),
+        };
+        let step = test.step;
+        let (next, stop) = ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("screen test"), window, |ui, _| {
+            let color = step.checked_sub(1).map_or(Color32::BLACK, |index| COLORS[index]);
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(color)).show(ui, |ui| {
+                if step == 0 {
+                    let text = "Look for dots with a wrong color on the next 5 screens.\n\nClick or press Space for the next one. Press Esc to stop.";
+                    ui.centered_and_justified(|ui| ui.label(RichText::new(text).size(24.0).color(Color32::WHITE)));
+                } else {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                }
+            });
+            ui.input(|input| {
+                let next = input.pointer.any_click() || input.key_pressed(egui::Key::Space);
+                (next, input.key_pressed(egui::Key::Escape) || input.viewport().close_requested())
+            })
+        });
+        test.step += usize::from(next);
+        if stop || test.step > COLORS.len() {
+            let place = test.place;
+            self.screen_test = None;
+            self.run_test(ctx, place);
+        }
+        if next || stop {
+            ctx.request_repaint();
+        }
     }
 
     fn copy_button(&mut self, ui: &mut egui::Ui) {
@@ -159,13 +263,14 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let scanning = self.scan.is_some();
+        let ready = !scanning && self.testing().is_none();
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             let label = if scanning { "Reading system…" } else { "Refresh (F5)" };
             let button = egui::Button::new((icon(REFRESH, 14.0), label))
                 .min_size(vec2(ui.available_width(), 34.0))
                 .corner_radius(6);
-            let clicked = ui.add_enabled(!scanning, button).clicked();
-            if clicked || (!scanning && ui.input(|input| input.key_pressed(egui::Key::F5))) {
+            let clicked = ui.add_enabled(ready, button).clicked();
+            if clicked || (ready && ui.input(|input| input.key_pressed(egui::Key::F5))) {
                 self.refresh(ui.ctx());
             }
             self.copy_button(ui);
@@ -189,7 +294,15 @@ impl eframe::App for App {
         if let Some(sections) = self.scan.as_ref().and_then(|scan| scan.try_recv().ok()) {
             self.scan = None;
             self.sections = sections;
+            self.findings.clear(); // The devices may have another order now.
         }
+        if let Some((place, findings)) =
+            self.running.as_ref().and_then(|(place, test)| Some((*place, test.try_recv().ok()?)))
+        {
+            self.running = None;
+            self.findings.insert(place, findings);
+        }
+        self.screen_test(ui.ctx());
 
         let sidebar = egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(12);
         egui::Panel::left("sections")
@@ -200,10 +313,16 @@ impl eframe::App for App {
             .show(ui, |ui| self.sidebar(ui));
 
         let content = egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(24);
-        egui::CentralPanel::default().frame(content).show(ui, |ui| match self.sections.get(self.selected) {
-            Some(section) => section_ui(ui, section),
-            None => _ = ui.weak("Reading system…"),
+        let start = egui::CentralPanel::default().frame(content).show(ui, |ui| match self.sections.get(self.selected) {
+            Some(section) => self.section_ui(ui, section),
+            None => {
+                ui.weak("Reading system…");
+                None
+            }
         });
+        if let Some(place) = start.inner {
+            self.start_test(ui.ctx(), place);
+        }
     }
 }
 
@@ -239,25 +358,89 @@ fn section_row(ui: &mut egui::Ui, section: &Section, selected: bool) -> Response
     response
 }
 
-fn section_ui(ui: &mut egui::Ui, section: &Section) {
-    ui.heading(section.title);
-    ui.add_space(16.0);
-    match &section.details {
-        Err(error) => _ = ui.label(format!("Windows could not report this: {error}")),
-        Ok(details) if details.groups.is_empty() => _ = ui.label("Windows did not report any."),
+impl App {
+    /// Returns the group whose test the user started.
+    fn section_ui(&self, ui: &mut egui::Ui, section: &Section) -> Option<Place> {
+        ui.heading(section.title);
+        ui.add_space(16.0);
+        let details = match &section.details {
+            Err(error) => {
+                ui.label(format!("Windows could not report this: {error}"));
+                return None;
+            }
+            Ok(details) if details.groups.is_empty() => {
+                ui.label("Windows did not report any.");
+                return None;
+            }
+            Ok(details) => details,
+        };
+        let mut start = None;
         // One scroll position per section.
-        Ok(details) => {
-            egui::ScrollArea::vertical().id_salt(section.title).auto_shrink(false).show(ui, |ui| {
-                for (index, group) in details.groups.iter().enumerate() {
-                    if index > 0 {
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                    }
-                    group_ui(ui, group, index);
+        egui::ScrollArea::vertical().id_salt(section.title).auto_shrink(false).show(ui, |ui| {
+            for (index, group) in details.groups.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
                 }
+                group_ui(ui, group, index);
+                let place = (self.selected, index);
+                if let Some(test) = &group.test
+                    && self.test_ui(ui, group, test, place)
+                {
+                    start = Some(place);
+                }
+            }
+        });
+        start
+    }
+
+    /// Returns true if the user started the test.
+    fn test_ui(&self, ui: &mut egui::Ui, group: &Group, test: &Test, place: Place) -> bool {
+        ui.add_space(8.0);
+        let testing = self.testing();
+        let clicked = ui.horizontal(|ui| {
+            let label = if testing == Some(place) { "Testing…" } else { "Test" };
+            let button = egui::Button::new((icon(PLAY, 12.0), label)).min_size(vec2(84.0, 30.0)).corner_radius(6);
+            let response = ui.add_enabled(testing.is_none() && self.scan.is_none(), button);
+            response.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, response.enabled(), format!("{label} {}", group.name))
             });
+            if testing == Some(place) {
+                ui.spinner();
+            }
+            ui.weak(test.about());
+            response.clicked()
+        });
+        if let Some(findings) = self.findings.get(&place) {
+            findings_ui(ui, findings);
         }
+        clicked.inner
+    }
+}
+
+/// The findings are sorted, the worst one first.
+fn findings_ui(ui: &mut egui::Ui, findings: &[Finding]) {
+    let verdict = match findings.first().map(|finding| finding.level) {
+        Some(Level::Fault) => "Fault found",
+        Some(Level::Warning) => "Needs attention",
+        Some(Level::Note) => "No faults found, see the notes",
+        _ => "No problems found",
+    };
+    let level = findings.first().map_or(Level::Good, |finding| finding.level);
+    ui.add_space(6.0);
+    ui.label(RichText::new(verdict).family(semibold()).size(15.0).color(level_color(ui, level)));
+    for finding in findings {
+        let glyph = match finding.level {
+            Level::Good => CHECK_MARK,
+            Level::Note => INFO,
+            Level::Warning => WARNING,
+            Level::Fault => ERROR,
+        };
+        ui.horizontal_top(|ui| {
+            ui.label(icon(glyph, 14.0).color(level_color(ui, finding.level)));
+            ui.add(egui::Label::new(&finding.text).wrap());
+        });
     }
 }
 
